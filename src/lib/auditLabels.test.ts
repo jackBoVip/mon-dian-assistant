@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { AUDIT_ACTION_LABELS, AUDIT_ENTITY_LABELS, auditActionLabel, auditEntityLabel, isOpaqueAuditId } from './auditLabels';
+import { AUDIT_ACTION_LABELS, AUDIT_ENTITY_LABELS, auditActionLabel, auditEntityLabel, auditMetadataSummary, isOpaqueAuditId } from './auditLabels';
 
 /**
  * 审计中文字典的契约守卫：**名单从 Rust 侧的调用点推导，不手写抽样**。
@@ -54,7 +54,10 @@ function auditCallSites(): Array<{ action: string; targetType: string; where: st
   for (const file of rustFiles(RUST_DIR)) {
     const src = productionCode(readFileSync(file, 'utf8'));
     const rel = file.slice(ROOT.length + 1);
-    for (const m of src.matchAll(/\b(?:audit|audit::record)\s*\(/g)) {
+    // 名字里带后缀的包装函数（`audit_meta` / `audit::record_with_metadata`）必须一起扫得到：
+    // 只列 `audit`/`audit::record` 的话，将来经它们写的新动作会被静默漏出清单之外——
+    // 那正是"少扫也算绿"那一类事故，与"手写抽样名单会漏"同一条教训。
+    for (const m of src.matchAll(/\b(?:audit|audit_meta|audit::record|audit::record_with_metadata)\s*\(/g)) {
       const open = (m.index ?? 0) + m[0].length - 1;
       const args = balancedArgs(src, open);
       const literals = [...args.matchAll(/"([^"]*)"/g)].map((x) => x[1]);
@@ -79,6 +82,9 @@ describe('审计动作与对象类型：每一条后端调用点都有中文名'
     for (const probe of ['auth.unlock', 'accounts.item.create', 'system.menu.rename', 'session.lock', 'system.role.delete']) {
       expect(sites.map((s) => s.action), `扫描结果里应当有 ${probe}`).toContain(probe);
     }
+    // `accounts.group.delete` 是唯一经 `audit_meta(`（带 metadata 摘要）写的那一条：
+    // 它扫不到就说明新包装函数名脱离了正则，那以后走这条路加的动作再没人守。
+    expect(sites.map((s) => s.action), '经 audit_meta 写的动作也要扫得到').toContain('accounts.group.delete');
   });
 
   it('每个 action 都在字典里，且中文名不是英文标识本身', () => {
@@ -137,5 +143,54 @@ describe('对象 id 的"只读不出信息"判据', () => {
     ]) {
       expect(isOpaqueAuditId(id), `${id} 不该被判成不透明`).toBe(false);
     }
+  });
+});
+
+describe('审计 metadata 摘要（目前只有删组会带）', () => {
+  const payload = (over: Record<string, unknown>) => JSON.stringify({
+    group: '生产环境',
+    movedTotal: 0,
+    movedLedger: 0,
+    movedRecycled: 0,
+    children: 0,
+    truncated: false,
+    moved: [],
+    ...over,
+  });
+
+  it('台账内与回收站分开报数，系统名只上前几个', () => {
+    const s = auditMetadataSummary(payload({
+      movedTotal: 4,
+      movedLedger: 3,
+      movedRecycled: 1,
+      moved: [
+        { id: 't1', name: '蒙电OA', recycled: false },
+        { id: 't2', name: '机房终端B', recycled: false },
+        { id: 't3', name: '计费库', recycled: false },
+        { id: 't4', name: '已删的', recycled: true },
+      ],
+    }));
+    expect(s).toContain('移出 3 个系统（回收站里另有 1 个）');
+    expect(s).toContain('蒙电OA、机房终端B、计费库');
+    // 摘要里不许把回收站那条的名字也算进列表
+    expect(s).not.toContain('已删的');
+  });
+
+  it('空分组要说清没改动任何归属，而不是留一格空白让人猜', () => {
+    expect(auditMetadataSummary(payload({}))).toContain('该分组下没有系统');
+  });
+
+  it('只有回收站里有系统时，ledger 为 0 也要出一句话', () => {
+    const s = auditMetadataSummary(payload({ movedTotal: 1, movedRecycled: 1, moved: [{ id: 't9', name: '回收的', recycled: true }] }));
+    expect(s).toContain('回收站里另有 1 个');
+  });
+
+  it('缺摘要、脏 JSON、非对象一律当没有摘要：一条脏数据不该把整张表搞红', () => {
+    expect(auditMetadataSummary(null)).toBeNull();
+    expect(auditMetadataSummary(undefined)).toBeNull();
+    expect(auditMetadataSummary('')).toBeNull();
+    expect(auditMetadataSummary('{不是 JSON')).toBeNull();
+    expect(auditMetadataSummary('[1,2]')).toBeNull();
+    expect(auditMetadataSummary('{"movedLedger":"三"}')).toBeNull();
   });
 });

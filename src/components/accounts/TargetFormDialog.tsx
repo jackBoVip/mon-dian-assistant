@@ -19,6 +19,7 @@ import {
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { TextField, SelectField } from '../ui/Field';
+import { GroupPicker, type GroupPickerOption } from '../ui/group-picker';
 import { Loading, ErrorState } from '../ui/StateBlocks';
 import { notify } from '../../state/notify';
 import { toNormalisedError } from '../../lib/errors';
@@ -148,6 +149,53 @@ function TargetFields({
     queryFn: () => api.listGroups(),
   });
 
+  /** 本轮刚建出来的组：列表重取回来之前先按本地记的名字顶上，
+   *  否则字段会在 invalidate → refetch 那一段闪成「当前分组（后端原值）」那种占位话术。 */
+  const [createdGroups, setCreatedGroups] = useState<Array<{ id: string; name: string }>>([]);
+
+  /**
+   * 建组走「先按名复用、复用不到才新建」。`vault_groups.name` 没有 UNIQUE 约束
+   * （migrations/0001_init.sql:89 那张表就这样），导入流程已经可能留下同名组，
+   * 再让输入框每次回车都 INSERT 一条只会让重名越攒越多。
+   */
+  const createGroup = useMutation({
+    mutationFn: async (name: string) => {
+      const trimmed = name.trim();
+      const hit = (groups.data ?? []).find((g) => g.name.trim().toLowerCase() === trimmed.toLowerCase());
+      if (hit) return { id: hit.id, name: hit.name };
+      return { id: await api.createGroup(trimmed, null), name: trimmed };
+    },
+    onSuccess: ({ id, name }) => {
+      setCreatedGroups((prev) => (prev.some((g) => g.id === id) ? prev : [...prev, { id, name }]));
+      void qc.invalidateQueries({ queryKey: queryKeys.groups });
+    },
+    onError: (raw) => notify('danger', toNormalisedError(raw).message),
+  });
+
+  const renameGroup = useMutation({
+    mutationFn: (input: { groupId: string; name: string }) => api.renameGroup(input.groupId, input.name),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.groups });
+      notify('success', '已重命名分组。');
+    },
+    onError: (raw) => notify('danger', toNormalisedError(raw).message),
+  });
+
+  /**
+   * 删组会把组内系统（含回收站里软删的那些）落到「未分组」——这是交付方 2026-12-07 定的口径。
+   * 界面在确认那一行已经把数量说清，这里再兜一步：删的正是本表单当前选中的组时把选择清回未分组，
+   * 否则保存会带回去一个已经不存在的 groupId。
+   */
+  const removeGroup = useMutation({
+    mutationFn: (groupId: string) => api.deleteGroup(groupId),
+    onSuccess: (moved) => {
+      void qc.invalidateQueries({ queryKey: queryKeys.groups });
+      // 数字来自后端，不是界面上那一档的 targetCount：两者口径相同但只有后端知道删除那一刻的真实值
+      notify('success', moved > 0 ? `已删除分组，${moved} 个系统已移到「未分组」。` : '已删除分组。');
+    },
+    onError: (raw) => notify('danger', toNormalisedError(raw).message),
+  });
+
   /**
    * 审查 F24：地址原先每敲一个字符就发一次相似目标查询——本仓库另外两处输入即查的地方
    * 都防了抖（启动器 200ms、口令强度 250ms），这一处漏了，输完一条长地址要打到十几次后端。
@@ -203,15 +251,23 @@ function TargetFields({
 
   // 编辑时自己就在相似结果里：不排掉的话，改个名字保存会被提示"这是同一系统，别重复建"
   const matches = useMemo(() => (similar.data ?? []).filter((m) => m.id !== targetId), [similar.data, targetId]);
-  const groupChoices = useMemo<Array<{ id: string; name: string }>>(() => {
-    const list = groups.data ?? [];
+  const groupChoices = useMemo<GroupPickerOption[]>(() => {
+    const list: GroupPickerOption[] = (groups.data ?? []).map((g) => ({
+      id: g.id,
+      name: g.name,
+      targetCount: g.targetCount,
+    }));
+    for (const c of createdGroups) {
+      if (!list.some((g) => g.id === c.id)) list.push({ ...c, targetCount: 0 });
+    }
     // 编辑那条的分组若不在回来的列表里（分组被删、或列表加载失败），补一条原值选项：
-    // 否则下拉显示「未分组」，用户改完名称一保存就把这条系统移出了它原本的分组
+    // 否则字段显示「未分组」，用户改完名称一保存就把这条系统移出了它原本的分组。
+    // 这一档只许回选、不许改名删除——后端本就查不到它，挂两颗钮等于邀请一次失败操作。
     if (groupId && !list.some((g) => g.id === groupId)) {
-      return [{ id: groupId, name: '当前分组（后端原值）' }, ...list];
+      return [{ id: groupId, name: '当前分组（后端原值）', targetCount: 0, manageable: false }, ...list];
     }
     return list;
-  }, [groups.data, groupId]);
+  }, [groups.data, groupId, createdGroups]);
   // 类型下拉：三档之外，编辑那条原本若是导入来的其它类型，多给它一档原值——不然初值落不进下拉，
   // 打开看着是「网页」、保存就把后端真正的类型改了
   const typeOptions = useMemo(() => {
@@ -241,11 +297,23 @@ function TargetFields({
             options={typeOptions.map((t) => ({ value: t, label: TARGET_TYPE_LABELS[t as KnownTargetType] ?? t }))}
           />
 
-          <SelectField
+          {/* 分组是"能有也能造"的字段：Radix Select 结构上不能打字，而正常库里往往一个分组都没有
+              （vault_groups 无种子数据，只有导入会写行），所以下拉只剩「未分组」一档、看着像坏了。 */}
+          <GroupPicker
             label="分组"
             value={groupId}
-            onValueChange={setGroupId}
-            options={[{ value: '', label: '未分组' }, ...groupChoices.map((g) => ({ value: g.id, label: g.name }))]}
+            groups={groupChoices}
+            topOptionLabel="未分组"
+            displayFallback="当前分组（后端原值）"
+            onChange={setGroupId}
+            onCreate={(name) => createGroup.mutateAsync(name).then((created) => created.id)}
+            onRename={(id, name) => renameGroup.mutateAsync({ groupId: id, name })}
+            onDelete={(id) =>
+              removeGroup.mutateAsync(id).then(() => {
+                // 只有删掉的正逢当前选中的那一组时才清选择，否则别把用户挑好的改掉
+                if (id === groupId) setGroupId('');
+              })
+            }
           />
         </div>
         {groups.isError ? <p className="mt-1 text-xs text-danger">分组列表加载失败，可先选「未分组」。</p> : null}

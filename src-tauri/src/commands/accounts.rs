@@ -5,7 +5,7 @@
 
 
 use super::{
-    action_policy, audit, extension_gate, payload_of, stats_view, ActionReply, CreateItemInput, CreateTargetInput, Result, StatsView, TargetDetail, TargetFilter, UpdateItemInput,
+    action_policy, audit, audit_meta, extension_gate, payload_of, stats_view, ActionReply, CreateItemInput, CreateTargetInput, Result, StatsView, TargetDetail, TargetFilter, UpdateItemInput,
 };
 use crate::db::repo;
 use crate::error::AppError;
@@ -90,6 +90,7 @@ fn target_query(f: &TargetFilter, limit: Option<i64>, offset: i64) -> repo::Targ
         group_id: f.group_id.as_deref().filter(|g| !g.trim().is_empty()),
         keyword: f.keyword.as_deref(),
         tag: f.tag.as_deref().filter(|t| !t.trim().is_empty()),
+        unassigned_only: f.unassigned_only.unwrap_or(false),
         favorite_only: f.favorite_only.unwrap_or(false),
         limit,
         offset,
@@ -162,6 +163,47 @@ pub fn create_group(name: String, parent_id: Option<String>) -> Result<String> {
     let id = repo::create_group(&core.db, &user, &name, parent_id.as_deref())?;
     audit(&core, Some(&user), "accounts.group.create", Some("group"), Some(&id), true, None, "app");
     Ok(id)
+}
+
+#[tauri::command]
+pub fn rename_group(group_id: String, name: String) -> Result<()> {
+    let core = crate::state::core();
+    let user = core.check_session()?;
+    rbac::require(&core.db, &user, perm::ACC_UPDATE)?;
+    repo::rename_group(&core.db, &group_id, &name)?;
+    audit(&core, Some(&user), "accounts.group.rename", Some("group"), Some(&group_id), true, None, "app");
+    Ok(())
+}
+
+/// 审计摘要里最多列多少个被摘出归属的系统。超过就写 `truncated` 与总数，
+/// 宁可摘要里自己承认"没列全"，也不能悄悄少记几条。
+const AUDIT_MOVED_CAP: usize = 100;
+
+/// 删除分组：组内系统（含回收站里软删的）由 repo 层落到「未分组」，删完仍是成功。
+/// 这一维会改掉若干系统的归属，所以走 `accounts.delete` 而不是 `accounts.update`。
+///
+/// 归属删完就接不回来，所以**旧归属随这一条审计写进 `metadata`**（界面对象列不显示 UUID，
+/// 每系统另记一行等于刷一屏匿名空行，故沿用 `soft_delete_target` 那"连带影响记一行"的先例）。
+/// 返回台账内被移走的条数——界面那句播报只能说那个数，回收站里的另算在摘要里。
+#[tauri::command]
+pub fn delete_group(group_id: String) -> Result<usize> {
+    let core = crate::state::core();
+    let user = core.check_session()?;
+    rbac::require(&core.db, &user, perm::ACC_DELETE)?;
+    let impact = repo::delete_group(&core.db, &group_id)?;
+    let recycled = impact.moved.iter().filter(|t| t.in_recycle_bin).count();
+    let ledger = impact.moved.len() - recycled;
+    let summary = serde_json::json!({
+        "group": impact.group_name,
+        "movedTotal": impact.moved.len(),
+        "movedLedger": ledger,
+        "movedRecycled": recycled,
+        "children": impact.children,
+        "truncated": impact.moved.len() > AUDIT_MOVED_CAP,
+        "moved": impact.moved.iter().take(AUDIT_MOVED_CAP).collect::<Vec<_>>(),
+    });
+    audit_meta(&core, Some(&user), "accounts.group.delete", Some("group"), Some(&group_id), true, None, "app", Some(&summary.to_string()));
+    Ok(ledger)
 }
 
 #[tauri::command]
@@ -583,6 +625,7 @@ mod tests {
             favorite_only,
             keyword: keyword.map(str::to_string),
             tag: None,
+            unassigned_only: None,
         }
     }
 
@@ -620,6 +663,7 @@ mod tests {
         assert_eq!(q.group_id, None);
         assert!(q.favorite_only, "「仅收藏」必须真的传下去");
         assert_eq!(q.keyword, Some("OA"));
+        assert!(!q.unassigned_only, "前端没发这一维就是不筛");
         assert_eq!((q.limit, q.offset), (Some(20), 40));
 
         let f2 = filter(Some("web"), Some("g1"), None, None);
@@ -645,6 +689,22 @@ mod tests {
             serde_json::from_str(r#"{"itemType":"all","keyword":"OA","groupId":null,"favoriteOnly":true}"#).unwrap();
         assert_eq!(legacy.tag, None);
         assert!(legacy.favorite_only.unwrap_or(false));
+        assert_eq!(legacy.unassigned_only, None, "老前端不发这一维也必须能解");
+    }
+
+    /// 键名必须是 camelCase 的 `unassignedOnly`。写成 `unassigned_only` 之类的 serde 会**静默**读成
+    /// None（`deny_unknown_fields` 只在多键时报错，拼错的键同样进不来 → 直接红，但不如这条直白），
+    /// 界面上就是"未分组那一档点了没反应"这种死控件。
+    #[test]
+    fn unassigned_only_arrives_under_the_camel_case_key() {
+        let f: TargetFilter = serde_json::from_str(r#"{"unassignedOnly":true}"#).unwrap();
+        assert!(f.unassigned_only.unwrap_or(false), "前端实际发的键名要能落到字段上");
+        let q = target_query(&f, Some(20), 0);
+        assert!(q.unassigned_only, "筛选项要真的进到查询条件，别停在结构体里");
+
+        // 拼错键名必须报错，而不是静默当成"没筛"
+        let wrong: serde_json::Result<TargetFilter> = serde_json::from_str(r#"{"unassigned_only":true}"#);
+        assert!(wrong.is_err(), "snake_case 的键名不该被悄悄收下");
     }
 
     #[test]

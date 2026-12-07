@@ -206,6 +206,11 @@ export const api = {
   listItemTags: () => call<string[]>('list_item_tags'),
   recentAccess: (limit?: number) => call<RecentAccessRow[]>('recent_access', { limit }),
   createGroup: (name: string, parentId?: string | null) => call<string>('create_group', { name, parentId }),
+  // 改名走 accounts.update、删除走 accounts.delete（与 soft_delete_target 同档）。
+  // 删除会把组内系统（含回收站里的）落到「未分组」——这是交付方 2026-12-07 定的口径；
+  // 返回的是**台账内**被移走的条数（回收站里那些另记在审计摘要 metadata 里）。
+  renameGroup: (groupId: string, name: string) => call<void>('rename_group', { groupId, name }),
+  deleteGroup: (groupId: string) => call<number>('delete_group', { groupId }),
   targetItems: (targetId: string) => call<ItemView[]>('target_items', { targetId }),
   targetDetail: (targetId: string) => call<TargetDetail>('target_detail', { targetId }),
   // 单条凭据的非秘密明细：编辑对话框的初值与补丁基准（读不到时对用户名保持 null，绝不编造）

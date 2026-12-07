@@ -20,6 +20,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   'accounts.fill.success': '自动填充成功',
   'accounts.fill.unavailable': '自动填充不可用',
   'accounts.group.create': '新建分组',
+  'accounts.group.delete': '删除分组',
+  'accounts.group.rename': '重命名分组',
   'accounts.import.commit': '导入台账',
   'accounts.import.preview': '预览导入文件',
   'accounts.item.create': '新增凭据',
@@ -155,4 +157,48 @@ const OPAQUE_ID = /^[a-z]*-?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 
 export function isOpaqueAuditId(targetId: string): boolean {
   return OPAQUE_ID.test(targetId);
+}
+
+/** 摘要里最多列几个系统名，其余以「等」收尾：审计表那一格只有两行的空间。 */
+const SUMMARY_NAME_CAP = 3;
+
+/**
+ * 审计 `metadata` 摘要 → 一行可读说明。目前只有 `accounts.group.delete` 会带这一份
+ * （删组会把组内系统——含回收站里的——摘到未分组，删完接不回来，旧归属只能靠它追溯）。
+ *
+ * 解析失败一律当"没有摘要"：一条脏数据不该把整张表搞红，也不该把半截 JSON 甩给用户看。
+ */
+export function auditMetadataSummary(metadata: string | null | undefined): string | null {
+  if (!metadata) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(metadata);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const o = parsed as {
+    movedLedger?: unknown;
+    movedRecycled?: unknown;
+    truncated?: unknown;
+    moved?: unknown;
+  };
+  if (typeof o.movedLedger !== 'number') return null;
+
+  const ledger = o.movedLedger;
+  const recycled = typeof o.movedRecycled === 'number' ? o.movedRecycled : 0;
+  if (ledger === 0 && recycled === 0) return '该分组下没有系统，未改动任何归属。';
+
+  const names = Array.isArray(o.moved)
+    ? o.moved
+        .filter((m): m is { name: string; recycled?: boolean } => !!m && typeof (m as { name?: unknown }).name === 'string' && !(m as { recycled?: boolean }).recycled)
+        .map((m) => m.name)
+        .slice(0, SUMMARY_NAME_CAP)
+    : [];
+  const shown = names.length;
+  const tail = ledger > shown ? ' 等' : '';
+  const list = names.length > 0 ? `：${names.join('、')}${tail}` : '';
+  const recycledNote = recycled > 0 ? `（回收站里另有 ${recycled} 个）` : '';
+  const trunc = o.truncated === true ? '（清单已截断，总数见 movedTotal）' : '';
+  return `移出 ${ledger} 个系统${recycledNote}${list}${trunc}`;
 }

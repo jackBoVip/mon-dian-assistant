@@ -1,5 +1,7 @@
 import { TARGET_TYPE_LABELS, type KnownTargetType } from '../../lib/types';
-import { chooseOption, closeSelect, selectOptions, selectValue } from '../../test/select';
+import { chooseOption, selectOptions, selectValue } from '../../test/select';
+import { pickerOptions, pickerValue, pressIn, typeInto, closePicker, isPickerOpen, openPicker } from '../../test/combobox';
+import { pointerTap } from '../../test/pointer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -20,6 +22,9 @@ const mocks = vi.hoisted(() => ({
   updateTarget: vi.fn(),
   targetDetail: vi.fn(),
   listGroups: vi.fn(),
+  createGroup: vi.fn(),
+  renameGroup: vi.fn(),
+  deleteGroup: vi.fn(),
   similarTargets: vi.fn(),
 }));
 
@@ -29,6 +34,9 @@ vi.mock('../../lib/api', () => ({
     updateTarget: (targetId: string, input: unknown) => mocks.updateTarget(targetId, input),
     targetDetail: (targetId: string) => mocks.targetDetail(targetId),
     listGroups: () => mocks.listGroups(),
+    createGroup: (name: string, parentId?: string | null) => mocks.createGroup(name, parentId),
+    renameGroup: (groupId: string, name: string) => mocks.renameGroup(groupId, name),
+    deleteGroup: (groupId: string) => mocks.deleteGroup(groupId),
     similarTargets: (address: string) => mocks.similarTargets(address),
   },
   ApiError: class ApiError extends Error {},
@@ -77,6 +85,9 @@ beforeEach(() => {
   mocks.updateTarget.mockReset().mockResolvedValue({ id: 't-9', displayName: '蒙电OA' });
   mocks.targetDetail.mockReset().mockResolvedValue(detail());
   mocks.listGroups.mockReset().mockResolvedValue([{ id: 'g1', name: '办公系统', targetCount: 3 }]);
+  mocks.createGroup.mockReset().mockResolvedValue('g-new');
+  mocks.renameGroup.mockReset().mockResolvedValue(undefined);
+  mocks.deleteGroup.mockReset().mockResolvedValue(undefined);
   mocks.similarTargets.mockReset().mockResolvedValue([]);
 });
 
@@ -113,11 +124,88 @@ describe('TargetFormDialog 版式（原型 948-1004）', () => {
     }
   });
 
-  it('分组下拉第一项是未分组，其余来自后端真实分组（原型那三项是写死的示例）', async () => {
+  it('分组候选来自后端真实分组、第一项是未分组，且这一栏能打字筛选（原型那三项是写死的示例）', async () => {
     renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
-    // 分组是异步查回来的：轮询到选项表里出现那条真实分组为止，而不是只等"请求发过"
-    await waitFor(() => expect(options('分组')).toEqual(['未分组', '办公系统']));
+    // 分组是异步查回来的：轮询到浮层里出现那条真实分组为止，而不是只等"请求发过"
+    await waitFor(() => expect(pickerOptions('分组')).toEqual(['未分组', '办公系统']));
     expect(mocks.listGroups).toHaveBeenCalled();
+    closePicker('分组');
+
+    // 「办公」既命中已有的「办公系统」，又是一条不存在的组名 → 两档并存，由用户挑
+    typeInto('分组', '办公');
+    expect(pickerOptions('分组')).toEqual(['办公系统', '新建分组「办公」']);
+    // 打字只是筛选：Tab 离开既不选中也不建组，输入框还原成已选的那一档
+    pressIn('分组', 'Tab');
+    expect(pickerValue('分组')).toBe('未分组');
+    expect(mocks.createGroup).not.toHaveBeenCalled();
+  });
+
+  it('键入的新组名按 Enter 即建组并挂上：建组是异步的，选中那一刻必须拿到 id', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await waitFor(() => expect(pickerOptions('分组')).toEqual(['未分组', '办公系统']));
+
+    typeInto('分组', '研发环境');
+    pressIn('分组', 'Enter');
+    await waitFor(() => expect(mocks.createGroup).toHaveBeenCalledWith('研发环境', null));
+    // 新组名当场回显，不等 list_groups 重取回来
+    await waitFor(() => expect(pickerValue('分组')).toBe('研发环境'));
+
+    fireEvent.change(screen.getByLabelText('系统名称'), { target: { value: '蒙电OA' } });
+    fireEvent.change(screen.getByLabelText('登录地址 (URL)'), { target: { value: 'https://oa.example.cn' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存系统' }));
+    await waitFor(() => expect(mocks.createTarget).toHaveBeenCalledTimes(1));
+    expect(mocks.createTarget.mock.calls[0][0].groupId).toBe('g-new');
+  });
+
+  it('与已有分组同名的输入复用那一档，不再 INSERT 第二条重名组', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await waitFor(() => expect(pickerOptions('分组')).toEqual(['未分组', '办公系统']));
+
+    // 精确同名（大小写不敏感）时连"新建"那一档都不该出现
+    typeInto('分组', '办公系统');
+    expect(pickerOptions('分组')).toEqual(['办公系统']);
+
+    pressIn('分组', 'Enter');
+    await waitFor(() => expect(pickerValue('分组')).toBe('办公系统'));
+    expect(mocks.createGroup).not.toHaveBeenCalled();
+    closePicker('分组');
+  });
+
+  it('分组的改名与删除挂在候选行上，删除前把会被移走的系统数量说清', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await waitFor(() => expect(pickerOptions('分组')).toEqual(['未分组', '办公系统']));
+
+    pointerTap(screen.getByRole('button', { name: '重命名分组「办公系统」' }));
+    const draft = screen.getByLabelText('办公系统 的新名称');
+    fireEvent.change(draft, { target: { value: '协同办公' } });
+    pointerTap(screen.getByRole('button', { name: '确认改名' }));
+    await waitFor(() => expect(mocks.renameGroup).toHaveBeenCalledWith('g1', '协同办公'));
+
+    pointerTap(screen.getByRole('button', { name: '删除分组「办公系统」' }));
+    // targetCount=3 是台账里未软删的那些；回收站里引用它的也算进去，所以文案分开说
+    expect(screen.getByText(/台账中的 3 个系统，以及回收站里引用它的系统/)).toBeInTheDocument();
+    expect(mocks.deleteGroup).not.toHaveBeenCalled();
+    pointerTap(screen.getByRole('button', { name: '确认删除分组' }));
+    await waitFor(() => expect(mocks.deleteGroup).toHaveBeenCalledWith('g1'));
+  });
+
+  it('分组浮层里按 Enter 不会顺手把整张表单提交掉', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await waitFor(() => expect(pickerOptions('分组')).toEqual(['未分组', '办公系统']));
+
+    typeInto('分组', '办公系');
+    pressIn('分组', 'Enter');
+    await waitFor(() => expect(pickerValue('分组')).toBe('办公系统'));
+    expect(mocks.createTarget).not.toHaveBeenCalled();
+  });
+
+  it('分组浮层展开时宿主弹窗不被 aria-hidden（Radix Select 那条未解决缺陷不在这一栏复现）', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await waitFor(() => expect(pickerOptions('分组')).toEqual(['未分组', '办公系统']));
+
+    expect(screen.getByRole('dialog', { name: '新增系统' })).not.toHaveAttribute('aria-hidden');
+    // 浮层还开着，字段本身也还读得到
+    expect(isPickerOpen('分组')).toBe(true);
   });
 
   it('一栏地址随类型换 label 与占位，逐字照原型 1352-1361', async () => {
@@ -250,10 +338,8 @@ describe('TargetFormDialog 编辑形态（交付方 2026-10-19：系统要能改
     expect(screen.getByLabelText('系统名称')).toHaveValue('蒙电OA');
     expect(screen.getByLabelText('登录地址 (URL)')).toHaveValue('https://oa.example.cn/login');
     expect(selectValue('系统类型')).toBe('网页');
-    // 分组那一档要等 list_groups 回来才有对应选项：在那之前触发钮只能是占位文字。
-    // Radix 收起时选项不进 DOM，所以等"钮上显示出了那条分组"而不是等一个 option 节点。
-    await waitFor(() => expect(selectValue('分组')).toBe('办公系统'));
-    expect(selectValue('分组')).toBe('办公系统');
+    // 分组那一档要等 list_groups 回来才认得出名字：在那之前这条只能显示占位文字
+    await waitFor(() => expect(pickerValue('分组')).toBe('办公系统'));
     // 新建走的那条路径在编辑形态里一次都不该被碰
     expect(mocks.createTarget).not.toHaveBeenCalled();
   });
@@ -322,14 +408,18 @@ describe('TargetFormDialog 编辑形态（交付方 2026-10-19：系统要能改
     expect(selectValue('系统类型')).toBe('网络设备');
   });
 
-  it('分组列表认不出后端那条分组时下拉保住原值：否则一保存就把系统移出了它原本的分组', async () => {
+  it('分组列表认不出后端那条分组时保住原值：否则一保存就把系统移出了它原本的分组', async () => {
     mocks.listGroups.mockResolvedValue([]);
     renderWithClient(<TargetFormDialog open targetId="t-9" onClose={vi.fn()} onSaved={vi.fn()} />);
     await screen.findByLabelText('系统名称');
 
-    expect(selectValue('分组')).toBe('当前分组（后端原值）');
-    const groups = await options('分组');
-    closeSelect();
+    expect(pickerValue('分组')).toBe('当前分组（后端原值）');
+    openPicker('分组');
+    const groups = screen.getAllByRole('option').map((o) => (o.textContent ?? '').trim());
+    // 这一档后端本就查不到，改名/删除只会给用户一次必然失败的操作——必须在浮层还开着的时候查
+    expect(screen.queryByRole('button', { name: '重命名分组「当前分组（后端原值）」' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '删除分组「当前分组（后端原值）」' })).toBeNull();
+    closePicker('分组');
     expect(groups).toEqual(['未分组', '当前分组（后端原值）']);
 
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }));

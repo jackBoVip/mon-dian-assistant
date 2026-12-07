@@ -68,6 +68,7 @@ describe('模态层：遮罩必须在面板之下', () => {
     const sources: Array<[string, string]> = [
       ['src/components/ui/select.tsx', 'SelectPrimitive.Content'],
       ['src/components/ui/dropdown-menu.tsx', 'DropdownMenuPrimitive.Content'],
+      ['src/components/ui/group-picker.tsx', 'PopoverPrimitive.Content'],
     ];
     for (const [file, tag] of sources) {
       const src = readFileSync(join(ROOT, file), 'utf8');

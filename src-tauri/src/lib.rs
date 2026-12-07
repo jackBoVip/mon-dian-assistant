@@ -537,6 +537,8 @@ pub fn run() {
             commands::accounts::list_item_tags,
             commands::accounts::recent_access,
             commands::accounts::create_group,
+            commands::accounts::rename_group,
+            commands::accounts::delete_group,
             commands::accounts::target_items,
             commands::accounts::target_detail,
             commands::accounts::item_detail,

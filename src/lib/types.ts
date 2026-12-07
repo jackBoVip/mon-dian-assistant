@@ -412,6 +412,8 @@ export interface TargetFilter {
   keyword?: string | null
   /** 标签筛选（需求 §2.2）。空串/缺省 = 不过滤；后端按凭据标签命中并大小写不敏感。 */
   tag?: string | null
+  /** 只看还没归组的系统（2026-12-07 补）。与 groupId 互斥，由界面上那一个控件保证。 */
+  unassignedOnly?: boolean | null
 }
 
 /** commands::accounts::recent_access 返回。只有非秘密摘要：目标名、凭据别名、类型、访问时刻。 */
@@ -690,6 +692,8 @@ export interface AuditRow {
   result: string
   errorCode: string | null
   source: string | null
+  /** 连带影响的摘要（JSON 文本）。目前只有删组会带，见 auditLabels 的 auditMetadataSummary。 */
+  metadata?: string | null
 }
 
 /** commands::system::BackupInfo（create_backup / list_backups / verify_backup 返回） */

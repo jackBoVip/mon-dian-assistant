@@ -67,6 +67,8 @@ pub struct AuditRow {
     pub result: String,
     pub error_code: Option<String>,
     pub source: Option<String>,
+    /// 连带影响的摘要（见 `audit::record_with_metadata`）。没有则前端不渲染摘要那一行。
+    pub metadata: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -340,6 +342,7 @@ pub fn list_audit_events(limit: Option<i64>) -> Result<Vec<AuditRow>> {
             result: e.result,
             error_code: e.error_code,
             source: e.source,
+            metadata: e.metadata,
         })
         .collect())
 }

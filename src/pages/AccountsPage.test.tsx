@@ -1,15 +1,18 @@
 import { pointerTap } from '../test/pointer';
+import { openPicker, pickOption, pickerOptions, pickerValue } from '../test/combobox';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountsPage } from './AccountsPage';
+import { queryKeys } from '../lib/queryClient';
 import { useLauncherNav } from '../state/launcherNav';
 import type { ItemView, PagedTargets, TargetFilter, TargetRow } from '../lib/types';
 
 /**
  * 账号中心（S 轮照原型改成主从两栏）的测试基准：
  * 左栏一次取满后端上限、右栏跟着当前系统取账号，筛选与分页都在右栏本地做。
- * 原型的类型胶囊、分组/标签下拉、统计条、回收站与最近访问这一轮从界面撤下（源文件保留），
+ * 原型的类型胶囊、标签下拉、统计条、回收站与最近访问这一轮从界面撤下（源文件保留），
+ * 分组筛选是 2026-12-07 点名补回的那一维，不在"撤下"名单里。
  * 所以这里既守"新结构按后端真实边界取数"，也守"撤下的那些入口和命令不再出现在这一页"。
  */
 const mocks = vi.hoisted(() => ({
@@ -99,13 +102,15 @@ const T1_ITEMS: ItemView[] = Array.from({ length: 12 }, (_, k) =>
 
 const TARGETS: TargetRow[] = [target(1), target(2)];
 
+/** 顺带把 QueryClient 交出来：要模拟"别处（弹窗）改了分组 → invalidate 触发本页重取"这类跨组件联动，
+ *  只改 mock 的返回值是不会让 react-query 重取的。 */
 function renderPage() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } });
-  return render(
+  return { qc, ...render(
     <QueryClientProvider client={qc}>
       <AccountsPage />
     </QueryClientProvider>,
-  );
+  ) };
 }
 
 /** 表格本体（role=table 那一片），用它把行查询限定在当前视图里。 */
@@ -171,8 +176,10 @@ describe('主从两栏的取数与选中', () => {
     const [filter, page, pageSize] = mocks.listTargetsPaged.mock.calls[0] as [TargetFilter, number, number];
     expect(page).toBe(1);
     expect(pageSize).toBe(LIST_LIMIT);
-    // 左栏不带任何条件：筛选那一整组控件已撤，命令不能再被多发键（Rust 侧 deny_unknown_fields）
-    expect(filter).toEqual({});
+    // 左栏只带 groupId 这一维（2026-12-07 补回分组筛选）：Rust 侧 TargetFilter 是
+    // deny_unknown_fields，多发的键是硬运行时错误，所以这里用 toEqual 精确锁死字段集合。
+    // 未筛选必须是 null 而不是 ''——后端 `?2 IS NULL OR t.group_id = ?2`，发 '' 会把结果筛空。
+    expect(filter).toEqual({ groupId: null, unassignedOnly: false });
 
     expect(mocks.targetItems).toHaveBeenCalledWith('t-1');
     // 默认选中第一项要让人看得见，而不只是"逻辑上选中了"
@@ -182,6 +189,68 @@ describe('主从两栏的取数与选中', () => {
     // 只断言那枚常量会放过"把界面上这句话改没了"，所以这里读的是右栏副标题本身。
     const subtitle = screen.getByRole('heading', { level: 2 }).parentElement;
     expect(subtitle?.textContent).toContain('不是本软件的登录凭据');
+  });
+
+  it('挑一个分组筛左栏：只带 groupId 重取系统，右栏跟着落到筛出的第一条', async () => {
+    mocks.listGroups.mockResolvedValue([{ id: 'g1', name: '办公系统', targetCount: 1, parentId: null }]);
+    renderPage();
+    await screen.findByText('账号-1');
+
+    openPicker('分组筛选');
+    expect(pickerOptions('分组筛选')).toEqual(['全部分组', '未分组', '办公系统']);
+    pickOption('分组筛选', '办公系统');
+
+    await waitFor(() => expect(mocks.listTargetsPaged).toHaveBeenCalledTimes(2));
+    const [filter] = mocks.listTargetsPaged.mock.calls[1] as [TargetFilter, number, number];
+    expect(filter).toEqual({ groupId: 'g1', unassignedOnly: false });
+    expect(pickerValue('分组筛选')).toBe('办公系统');
+  });
+
+  it('筛着用掉的分组被删掉后自动清回全部：否则左栏空着且看不出是被筛空的', async () => {
+    mocks.listGroups.mockResolvedValue([{ id: 'g1', name: '办公系统', targetCount: 1, parentId: null }]);
+    const { qc } = renderPage();
+    await screen.findByText('账号-1');
+
+    pickOption('分组筛选', '办公系统');
+    await waitFor(() => expect(mocks.listTargetsPaged).toHaveBeenCalledTimes(2));
+
+    // 弹窗里删掉了这一组 → 分组缓存作废、list_groups 重取回来少了它
+    mocks.listGroups.mockResolvedValue([]);
+    mocks.listTargetsPaged.mockImplementation((f: TargetFilter) =>
+      Promise.resolve(
+        f.groupId
+          ? { rows: [], total: 0, page: 1, pageSize: LIST_LIMIT }
+          : { rows: [target(1)], total: 1, page: 1, pageSize: LIST_LIMIT },
+      ),
+    );
+    void qc.invalidateQueries({ queryKey: queryKeys.groups });
+
+    // 不能拿 toHaveBeenCalledWith 断言：首取本来就是"两个条件都不筛"，那条断言会被第 0 次调用白判过
+    await waitFor(() => expect(mocks.listTargetsPaged.mock.calls.length).toBeGreaterThanOrEqual(3), { timeout: 3000 });
+    const [lastFilter] = mocks.listTargetsPaged.mock.calls.slice(-1)[0] as [TargetFilter, number, number];
+    expect(lastFilter).toEqual({ groupId: null, unassignedOnly: false });
+    expect(pickerValue('分组筛选')).toBe('全部分组');
+  });
+
+  it('选「未分组」：按 unassignedOnly 重取，且这一档不会被"分组已被删"那条清理误伤', async () => {
+    mocks.listGroups.mockResolvedValue([{ id: 'g1', name: '办公系统', targetCount: 1, parentId: null }]);
+    const { qc } = renderPage();
+    await screen.findByText('账号-1');
+
+    pickOption('分组筛选', '未分组');
+    await waitFor(() => expect(mocks.listTargetsPaged).toHaveBeenCalledTimes(2));
+    const [filter] = mocks.listTargetsPaged.mock.calls[1] as [TargetFilter, number, number];
+    // 哨兵值只在界面内部流转，绝不作为 groupId 发给后端
+    expect(filter).toEqual({ groupId: null, unassignedOnly: true });
+    expect(pickerValue('分组筛选')).toBe('未分组');
+
+    // 那一档不是分组 id：缓存重取（甚至取回空表）都不该把它清回「全部分组」
+    mocks.listGroups.mockResolvedValue([]);
+    void qc.invalidateQueries({ queryKey: queryKeys.groups });
+    await waitFor(() => expect(mocks.listGroups).toHaveBeenCalledTimes(2));
+    expect(pickerValue('分组筛选')).toBe('未分组');
+    const [still] = mocks.listTargetsPaged.mock.calls.slice(-1)[0] as [TargetFilter, number, number];
+    expect(still).toEqual({ groupId: null, unassignedOnly: true });
   });
 
   it('点左栏另一个系统：右栏换 id 取数，页码回到第 1 页', async () => {
@@ -642,13 +711,15 @@ describe('编辑入口摆在这一页上（交付方 2026-10-19：原先只有�
 });
 
 describe('这一轮撤下的入口不在本页留下残影', () => {
-  it('类型胶囊、分组/标签下拉、统计条、回收站、最近访问都查不到，且相关命令一次都不发', async () => {
+  it('类型胶囊、标签下拉、统计条、回收站、最近访问都查不到，且相关命令一次都不发', async () => {
     renderPage();
     await screen.findByText('账号-1');
 
     expect(screen.queryByRole('tab', { name: '数据库' })).toBeNull();
     expect(screen.queryByLabelText('标签筛选')).toBeNull();
-    expect(screen.queryByLabelText('分组筛选')).toBeNull();
+    // 分组筛选是 2026-12-07 点名补回的那一维（分组从此能建能改名，筛它才有意义），
+    // 其余几维仍是撤下状态，不许跟着悄悄长回来
+    expect(screen.getByRole('combobox', { name: '分组筛选' })).toBeInTheDocument();
     expect(screen.queryByLabelText('每页条数')).toBeNull();
     expect(screen.queryByText('回收站')).toBeNull();
     expect(screen.queryByText('最近访问')).toBeNull();

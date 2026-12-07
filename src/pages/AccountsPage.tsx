@@ -11,7 +11,8 @@ import { SystemIODialog, type SystemIOMode } from '../components/accounts/System
 import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
 import { DropdownItem, Menu } from '../components/ui/dropdown-menu';
-import { targetTypeLabel, type ItemView, type TargetRow } from '../lib/types';
+import { GroupPicker } from '../components/ui/group-picker';
+import { targetTypeLabel, type ItemView, type TargetFilter, type TargetRow } from '../lib/types';
 import { Loading, ErrorState } from '../components/ui/StateBlocks';
 import { Icon } from '../components/ui/Icon';
 import { formatTimestamp } from '../lib/format';
@@ -28,6 +29,12 @@ import { connectTarget, copyPassword, copyUsername, openAndFill } from '../lib/a
 const LIST_LIMIT = 200;
 /** 右侧账号表每页行数（原型页脚是"共 N 条数据 + 页码"，没有每页条数下拉）。 */
 const PAGE_SIZE = 10;
+
+/**
+ * 筛选栏里「未分组」那一档的哨兵值：它不是任何分组的 id（真实 id 是 UUID），
+ * 只在这一个控件里表示"筛 `group_id IS NULL`"。
+ */
+const UNASSIGNED = '@unassigned';
 
 /**
  * 那颗跳转按钮的说法，必须等于命令真正做的事（后端按类型分三路，见 commands/launcher.rs::connect_target）：
@@ -49,7 +56,9 @@ function openActionLabel(itemType: string): { aria: string; title: string } {
 /**
  * 账号中心（原型的主从两栏）：左 240px 接入系统列表，右栏当前系统下的托管账号表。
  *
- * 原型的筛选（类型胶囊、分组、标签）与统计条在这一轮从界面撤下。复制用户名/密码与删除都在行内
+ * 原型的筛选里，类型胶囊与标签在 2026-10-21 那一轮从界面撤下（源文件保留）；**分组筛选按交付方
+ * 2026-12-07 的要求补回**——分组从此能建能改名能删，筛它才有数据来源（左栏只读形态，建/改/删仍在弹窗里）。
+ * 复制用户名/密码与删除都在行内
  * （交付方 2026-10-21：操作列新增两颗复制钮，账号名称双击也复制用户名，不再点开抽屉）；
  * 更早一轮 2026-10-19 已把编辑提上来——交付方的原话是找不到入口。系统同名同址的编辑走右栏那颗
  * 「编辑系统」。后端命令一条没动。
@@ -57,6 +66,9 @@ function openActionLabel(itemType: string): { aria: string; title: string } {
 export function AccountsPage() {
   const [picked, setPicked] = useState<string | null>(null);
   const [keyword, setKeyword] = useState('');
+  /** 左栏按分组筛：空串 = 全部，`UNASSIGNED` = 只看没归组的，其余是分组 id。
+   *  后端 `?2 IS NULL OR t.group_id = ?2`，所以"未筛选"必须发 null；发空串会把结果筛空。 */
+  const [groupFilter, setGroupFilter] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [page, setPage] = useState(1);
@@ -96,10 +108,31 @@ export function AccountsPage() {
     useLauncherNav.getState().clear();
   }, [pendingNav]);
 
-  // 筛选条件全撤 → 只发空对象：Rust TargetFilter 是 deny_unknown_fields，多发的键是硬运行时错误
+  const groups = useQuery({ queryKey: queryKeys.groups, queryFn: () => api.listGroups() });
+
+  // 筛掉的那个分组被删掉了（弹窗里就能删）：不清回「全部」，左栏会一直空着且看不出原因。
+  // 「未分组」那一档是哨兵、不是分组 id，必须跳过这个判定，否则它一被选中就立刻被自己清掉。
+  useEffect(() => {
+    if (groupFilter && groupFilter !== UNASSIGNED && groups.data && !groups.data.some((g) => g.id === groupFilter)) {
+      setGroupFilter('');
+    }
+  }, [groupFilter, groups.data]);
+
+  // Rust TargetFilter 是 deny_unknown_fields，只发这两个已知键；「未分组」与"某个组"互斥，
+  // 由上面那一个控件保证（两维同时为真在 SQL 层恒空，已有一条用例钉着这个事实）。
+  const targetFilter: TargetFilter = {
+    groupId: groupFilter && groupFilter !== UNASSIGNED ? groupFilter : null,
+    unassignedOnly: groupFilter === UNASSIGNED,
+  };
+  // 「未分组」做成一条不可管理的候选项：组件对 manageable=false 的档位本来就不挂改名/删除，
+  // 所以这一档不需要给组件加任何新概念。
+  const filterChoices = [
+    { id: UNASSIGNED, name: '未分组', targetCount: 0, manageable: false },
+    ...(groups.data ?? []),
+  ];
   const targets = useQuery({
-    queryKey: queryKeys.targetsPaged({}, 1, LIST_LIMIT),
-    queryFn: () => api.listTargetsPaged({}, 1, LIST_LIMIT),
+    queryKey: queryKeys.targetsPaged(targetFilter, 1, LIST_LIMIT),
+    queryFn: () => api.listTargetsPaged(targetFilter, 1, LIST_LIMIT),
     placeholderData: keepPreviousData,
   });
 
@@ -239,6 +272,24 @@ export function AccountsPage() {
               <Icon name="plus" size={13} />
             </Button>
           </div>
+        </div>
+
+        {/* 只读形态的可打字选择器：筛选栏里新建/改名/删除都没有落点，那些动作留在「新增系统」弹窗里。
+            「未分组」那一档走哨兵 id（见 UNASSIGNED），后端已能按 group_id IS NULL 筛，
+            所以它不是一档点了没结果的假选项。 */}
+        <div className="pb-2">
+          <GroupPicker
+            id="group-filter"
+            label="分组筛选"
+            value={groupFilter}
+            groups={filterChoices}
+            topOptionLabel="全部分组"
+            placeholder="按分组收窄左栏"
+            onChange={(id) => {
+              setGroupFilter(id);
+              setPage(1);
+            }}
+          />
         </div>
 
         <div className="system-list" aria-busy={targets.isLoading}>

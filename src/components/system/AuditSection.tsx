@@ -14,7 +14,7 @@ import {
   PaginationNav,
 } from '../ui/pagination';
 import { pageItems } from '../../lib/pageWindow';
-import { auditActionLabel, auditEntityLabel, isOpaqueAuditId } from '../../lib/auditLabels';
+import { auditActionLabel, auditEntityLabel, auditMetadataSummary, isOpaqueAuditId } from '../../lib/auditLabels';
 import { formatTimestamp } from '../../lib/format';
 
 const RESULT_TONE: Record<string, BadgeTone> = { success: 'success', failure: 'danger', denied: 'warning' };
@@ -28,6 +28,22 @@ const FETCH_LIMIT = 1000;
 const PAGE_SIZES = [20, 50, 100] as const;
 
 /** 审计日志：只读、追加式；仅呈现动作元数据，绝不含秘密。 */
+/**
+ * 连带影响的摘要（目前只有「删除分组」会带 metadata：它会把组内系统——含回收站里的——摘到未分组，
+ * 删完接不回来，旧归属只能靠这一条追溯）。
+ * 刻意挂在「动作」那一格下面而不是新加一列：审计表是七列的吸顶表，为一行摘要动列宽与吸顶那套
+ * 条款不划算。原始 JSON 留在这行的 title 里，要核对时悬停即得。
+ */
+function MetadataNote({ metadata }: { metadata?: string | null }) {
+  const summary = auditMetadataSummary(metadata);
+  if (!summary) return null;
+  return (
+    <div className="text-xs text-ink-muted" title={metadata ?? undefined}>
+      {summary}
+    </div>
+  );
+}
+
 export function AuditSection() {
   const [pageSize, setPageSize] = useState<number>(PAGE_SIZES[0]);
   const [page, setPage] = useState(1);
@@ -75,7 +91,10 @@ export function AuditSection() {
                       {/* 只上昵称：内部标识（UUID）在表里每一行都一样，占掉两行宽度却读不出任何信息。
                           后端没给昵称（历史行、系统写的事件）时才回落显示 actorId，不然这一格会空着。 */}
                       <td className="text-xs">{e.actorNickname ?? e.actorId ?? '系统'}</td>
-                      <td title={e.action}>{auditActionLabel(e.action)}</td>
+                      <td title={e.action}>
+                        {auditActionLabel(e.action)}
+                        <MetadataNote metadata={e.metadata} />
+                      </td>
                       <td className="text-xs" title={e.targetId ? `${e.targetType ?? ''} ${e.targetId}`.trim() : undefined}>
                         {e.targetType ? auditEntityLabel(e.targetType) : '—'}
                         {/* UUID 主键不上屏（交付方点名），但可读标识留着：导出文件名、菜单节点键这类

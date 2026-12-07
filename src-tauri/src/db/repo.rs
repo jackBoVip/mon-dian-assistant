@@ -224,6 +224,9 @@ pub struct TargetQuery<'a> {
     pub keyword: Option<&'a str>,
     /// 按凭据标签筛选：只要该目标下有**启用且未删**的凭据带这个标签就命中（大小写不敏感）。
     pub tag: Option<&'a str>,
+    /// 只看还没归组的系统（`group_id IS NULL`）。与 `group_id` 互斥：两个都要真等于要求
+    /// "等于某个组、同时又不等于任何组"，结果恒空——界面靠单个控件保证互斥，SQL 这层不兜。
+    pub unassigned_only: bool,
     pub favorite_only: bool,
     pub limit: Option<i64>,
     pub offset: i64,
@@ -257,7 +260,8 @@ const TARGET_FILTER_FROM_WHERE: &str = "FROM vault_targets t \
      AND (?5 IS NULL OR t.id IN (SELECT i.target_id FROM vault_items i \
                                  JOIN vault_item_tags g ON g.item_id = i.id \
                                  WHERE i.deleted_at IS NULL AND i.status = 'active' \
-                                 AND LOWER(g.tag) = LOWER(?5)))";
+                                 AND LOWER(g.tag) = LOWER(?5))) \
+     AND (?6 = 0 OR t.group_id IS NULL)";
 
 fn target_row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<TargetRow> {
     Ok(TargetRow {
@@ -283,20 +287,21 @@ pub fn query_targets(db: &Db, q: &TargetQuery) -> Result<(Vec<TargetRow>, i64)> 
         }
     });
     let fav = q.favorite_only as i64;
+    let unassigned = q.unassigned_only as i64;
     let tag = q.tag.map(|t| t.trim()).filter(|t| !t.is_empty());
     let conn = db.lock_conn();
     let total: i64 = conn.query_row(
         &format!("SELECT count(*) {TARGET_FILTER_FROM_WHERE}"),
-        params![q.item_type, q.group_id, needle, fav, tag],
+        params![q.item_type, q.group_id, needle, fav, tag, unassigned],
         |r| r.get(0),
     )?;
     let mut stmt = conn.prepare(&format!(
         "SELECT {TARGET_ROW_COLS}
-         {TARGET_FILTER_FROM_WHERE} ORDER BY t.updated_at DESC, t.id DESC LIMIT ?6 OFFSET ?7"
+         {TARGET_FILTER_FROM_WHERE} ORDER BY t.updated_at DESC, t.id DESC LIMIT ?7 OFFSET ?8"
     ))?;
     let rows = stmt
         .query_map(
-            params![q.item_type, q.group_id, needle, fav, tag, q.limit.unwrap_or(i64::MAX), q.offset],
+            params![q.item_type, q.group_id, needle, fav, tag, unassigned, q.limit.unwrap_or(i64::MAX), q.offset],
             target_row_from,
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -945,6 +950,85 @@ pub fn create_group(db: &Db, actor: &str, name: &str, parent_id: Option<&str>) -
     Ok(id)
 }
 
+/// 改分组名。`vault_groups.name` 没有 UNIQUE 约束（导入流程就可能留下同名组），
+/// 所以同名不在这里拦，由界面在提交前提示；这里只管"空名不入库"与"组不存在"。
+pub fn rename_group(db: &Db, group_id: &str, name: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::InvalidInput);
+    }
+    let conn = db.lock_conn();
+    let n = conn.execute(
+        "UPDATE vault_groups SET name=?1 WHERE id=?2",
+        params![name, group_id],
+    )?;
+    if n == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+/// 被删分组摘出来的一条系统。`in_recycle_bin` 单独带出来：界面上报数只能说台账里那些，
+/// 但审计摘要必须把回收站里的也算上（它们的归属同样被清空了）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMovedTarget {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "recycled")]
+    pub in_recycle_bin: bool,
+}
+
+/// `delete_group` 的连带影响，交给命令层写进审计摘要与界面播报。
+#[derive(Debug, Clone, Default)]
+pub struct GroupDeleteImpact {
+    pub group_name: String,
+    pub moved: Vec<GroupMovedTarget>,
+    /// 被落到顶层的子组数。建组一律平铺，正常恒为 0，这一维只是防御。
+    pub children: usize,
+}
+
+/// 删除分组，并把组内系统的归属一并落到「未分组」。
+///
+/// 置空必须在 `DELETE` 之前、且**不带 `deleted_at IS NULL` 条件**：`vault_targets.group_id`
+/// 与 `vault_groups.parent_id` 都没写 ON DELETE 子句，而连接上 `PRAGMA foreign_keys=ON`
+/// （见 db/mod.rs），回收站里软删的系统同样引用着这一组，漏掉它们就直接撞外键、把 rusqlite
+/// 原文顶到界面上。子组只是防御性处理：建组一律平铺，现存库里不该有树。
+///
+/// 这是口径里的"删组即把系统移到未分组"，不静默改任何凭据内容。返回的清单就是被摘掉归属的
+/// 那批系统——删组不可恢复归属，唯一的事后依据是这一份摘要随审计落库（见 commands::audit_meta）。
+pub fn delete_group(db: &Db, group_id: &str) -> Result<GroupDeleteImpact> {
+    let conn = db.lock_conn();
+    let head: Option<(String,)> = conn
+        .query_row("SELECT name FROM vault_groups WHERE id=?1", params![group_id], |r| Ok((r.get(0)?,)))
+        .optional()?;
+    let group_name = head.ok_or(AppError::NotFound)?.0;
+
+    // 先读旧归属再置空：置空之后这一组就查无此处了
+    let mut stmt = conn.prepare(
+        "SELECT id, display_name, CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END
+         FROM vault_targets WHERE group_id=?1 ORDER BY display_name, id",
+    )?;
+    let moved = stmt
+        .query_map(params![group_id], |r| {
+            Ok(GroupMovedTarget { id: r.get(0)?, name: r.get(1)?, in_recycle_bin: r.get::<_, i64>(2)? != 0 })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let children: i64 = conn
+        .query_row("SELECT count(*) FROM vault_groups WHERE parent_id=?1", params![group_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("UPDATE vault_targets SET group_id=NULL WHERE group_id=?1", params![group_id])?;
+    tx.execute("UPDATE vault_groups SET parent_id=NULL WHERE parent_id=?1", params![group_id])?;
+    tx.execute("DELETE FROM vault_groups WHERE id=?1", params![group_id])?;
+    tx.commit()?;
+    Ok(GroupDeleteImpact { group_name, moved, children: children as usize })
+}
+
 /// 更新目标的地址类元数据（不改动任何凭据内容）。
 pub fn update_target_meta(db: &Db, vk: &VaultKey, actor: &str, target_id: &str, meta: &TargetSecretPayload, display_name: Option<&str>, group_id: Option<Option<&str>>) -> Result<()> {
     let conn = db.lock_conn();
@@ -1127,6 +1211,36 @@ mod tests {
 
         let (_, total) = query_targets(&db, &TargetQuery { keyword: Some("   "), ..Default::default() }).unwrap();
         assert_eq!(total, 2, "空白关键字等于不过滤");
+    }
+
+    /// 「只看未分组」这一维必须能在 SQL 层做到：否则筛选栏那一档就是个点了没结果的假选项。
+    #[test]
+    fn unassigned_only_lists_the_ungrouped_targets() {
+        let (db, vk) = setup();
+        let g = create_group(&db, "u1", "办公系统", None).unwrap();
+        let grouped = create_target(
+            &db,
+            &vk,
+            "u1",
+            &NewTarget { target_type: "web".into(), display_name: "有组的".into(), group_id: Some(g.clone()), meta: TargetSecretPayload::default() },
+        )
+        .unwrap();
+        let loose = web_target(&db, &vk, "没组的", "https://loose.cn");
+
+        let (rows, total) = query_targets(&db, &TargetQuery { unassigned_only: true, ..Default::default() }).unwrap();
+        assert_eq!(total, 1, "只有没归组的那条命中");
+        assert_eq!(rows[0].id, loose);
+        assert_ne!(rows[0].id, grouped);
+
+        // 两维同时置真 = 恒空（"等于某个组"与"不等于任何组"不可能同时成立）。
+        // 互斥由界面上那一个控件保证，这一条把后果钉在 SQL 层的事实上，别让它看起来像 bug。
+        let (_, both) = query_targets(&db, &TargetQuery { group_id: Some(&g), unassigned_only: true, ..Default::default() }).unwrap();
+        assert_eq!(both, 0);
+
+        // 软删的那条本就不在台账里：它被删掉后不该因为"归属空着"又冒进未分组筛选
+        soft_delete_target(&db, "u1", &loose).unwrap();
+        let (_, after) = query_targets(&db, &TargetQuery { unassigned_only: true, ..Default::default() }).unwrap();
+        assert_eq!(after, 0, "未分组筛选仍只数未删除的目标");
     }
 
     #[test]
@@ -1560,6 +1674,89 @@ mod tests {
         let sub = create_group(&db, "u1", "核心业务", Some(&g)).unwrap();
         assert_eq!(list_groups(&db).unwrap().iter().find(|x| x.id == sub).unwrap().parent_id.as_deref(), Some(g.as_str()));
         assert!(create_group(&db, "u1", "   ", None).is_err(), "空组名不得入库");
+    }
+
+    #[test]
+    fn rename_group_trims_and_refuses_blank_or_unknown_id() {
+        let (db, _vk) = setup();
+        let g = create_group(&db, "u1", "生产环境", None).unwrap();
+
+        rename_group(&db, &g, "  核心生产  ").unwrap();
+        let rows = list_groups(&db).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "核心生产", "改名同样要 trim");
+
+        assert!(rename_group(&db, &g, "   ").is_err(), "空组名不得入库");
+        assert!(rename_group(&db, "no-such-group", "随便").is_err(), "不存在的组要报错，不能静默成功");
+        assert_eq!(
+            list_groups(&db).unwrap()[0].name,
+            "核心生产",
+            "失败的那次改名不得改动原值"
+        );
+    }
+
+    /// 口径「删组即把组内系统移到未分组」：置空必须覆盖回收站里那一批，否则外键拦着删不掉，
+    /// 而界面上只能看到一句 rusqlite 原文。
+    #[test]
+    fn delete_group_unlinks_targets_including_the_soft_deleted_ones() {
+        let (db, vk) = setup();
+        let g = create_group(&db, "u1", "临时项目组", None).unwrap();
+        let mk = |name: &str| {
+            create_target(
+                &db,
+                &vk,
+                "u1",
+                &NewTarget {
+                    target_type: "web".into(),
+                    display_name: name.into(),
+                    group_id: Some(g.clone()),
+                    meta: TargetSecretPayload::default(),
+                },
+            )
+            .unwrap()
+        };
+        let keep = mk("在用的系统");
+        let gone = mk("已进回收站的系统");
+        let sub = create_group(&db, "u1", "子组", Some(&g)).unwrap();
+        soft_delete_target(&db, "u1", &gone).unwrap();
+
+        let impact = delete_group(&db, &g).unwrap();
+
+        let groups = list_groups(&db).unwrap();
+        assert!(groups.iter().all(|x| x.id != g), "分组行要删掉");
+        // 摘出来的清单要能同时报出"台账里那些"和"回收站里那些"，界面上说前者、审计摘要记全部
+        assert_eq!(impact.group_name, "临时项目组");
+        assert_eq!(impact.moved.len(), 2, "两条系统的归属都被清空");
+        assert_eq!(impact.moved.iter().filter(|t| !t.in_recycle_bin).count(), 1);
+        assert_eq!(impact.moved.iter().filter(|t| t.in_recycle_bin).count(), 1);
+        assert!(impact.moved.iter().any(|t| t.id == keep && t.name == "在用的系统"));
+        assert!(impact.moved.iter().any(|t| t.id == gone && t.in_recycle_bin));
+        assert_eq!(impact.children, 1, "子组数要报出来（正常库里恒为 0）");
+        assert_eq!(get_target_row(&db, &keep).unwrap().group_id, None, "台账里的系统落到未分组");
+        assert!(
+            get_target_row(&db, &gone).is_err(),
+            "删组不得把回收站里那条捞回台账"
+        );
+
+        // guard 必须收窄在一个块里：lock_conn 的同线程重入守卫会把进程直接 panic 掉
+        let (deleted_group, deleted_at): (Option<String>, Option<String>) = {
+            let conn = db.lock_conn();
+            conn.query_row(
+                "SELECT group_id, deleted_at FROM vault_targets WHERE id=?1",
+                params![gone],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(deleted_group, None, "回收站里的系统也要置空，否则外键拦着删不掉分组");
+        assert!(deleted_at.is_some(), "置空归属不得顺手清掉软删标记");
+
+        assert_eq!(
+            groups.iter().find(|x| x.id == sub).unwrap().parent_id,
+            None,
+            "父组被删时子组落到顶层，不留悬空引用"
+        );
+        assert!(delete_group(&db, "no-such-group").is_err(), "不存在的组要报错");
     }
 
     #[test]

@@ -37,7 +37,14 @@ pub(crate) fn user(core: &AppCore) -> Result<String> {
 
 /// 审计写入的简写：action / target_type / target_id / result。
 pub(crate) fn audit(core: &AppCore, actor: Option<&str>, action: &str, ttype: Option<&str>, tid: Option<&str>, ok: bool, err: Option<&str>, source: &str) {
-    let _ = crate::audit::record(
+    audit_meta(core, actor, action, ttype, tid, ok, err, source, None);
+}
+
+/// 同 `audit`，多带一份 `metadata` 摘要：给"一行记不下、又必须能追溯"的连带影响用
+/// （目前只有 `delete_group`——它会把组内系统摘到未分组）。
+/// 新动作若走这一条，`src/lib/auditLabels.test.ts` 的推导正则必须扫得到这个函数名。
+pub(crate) fn audit_meta(core: &AppCore, actor: Option<&str>, action: &str, ttype: Option<&str>, tid: Option<&str>, ok: bool, err: Option<&str>, source: &str, metadata: Option<&str>) {
+    let _ = crate::audit::record_with_metadata(
         &core.db,
         actor,
         action,
@@ -46,6 +53,7 @@ pub(crate) fn audit(core: &AppCore, actor: Option<&str>, action: &str, ttype: Op
         if ok { "success" } else { "failure" },
         err,
         Some(source),
+        metadata,
     );
 }
 
@@ -144,6 +152,8 @@ pub struct TargetFilter {
     pub keyword: Option<String>,
     /// 标签筛选（需求 §2.2 台账首页要求"标签"入口）。空串按"未筛选"处理。
     pub tag: Option<String>,
+    /// 只看还没归组的系统（2026-12-07 补的那一维）。与 `group_id` 互斥，界面由单个控件保证。
+    pub unassigned_only: Option<bool>,
 }
 
 #[derive(Deserialize)]

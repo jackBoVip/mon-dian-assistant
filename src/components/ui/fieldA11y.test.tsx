@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { TextField, SelectField } from './Field';
+import { GroupPicker } from './group-picker';
+import { pointerTap } from '../../test/pointer';
 import { Checkbox } from './checkbox';
 import { Label } from './field-primitives';
 
@@ -52,6 +54,24 @@ describe('换件后的两枚控件的可及性形状', () => {
     // Radix 的 Trigger 不带 aria-haspopup（本仓库以 node_modules 里的实际渲染为准，不猜上游行为），
     // 弹层自己才是 role=listbox；这里守的是"可及名 + 展开态"这两件真会影响读屏的东西。
     expect(trigger).toHaveAttribute('data-state', 'closed');
+  });
+
+  it('GroupPicker 也是 combobox：可及名来自 label，收起时 aria-expanded=false、展开后才有 aria-controls', () => {
+    render(
+      <GroupPicker
+        label="分组"
+        value=""
+        groups={[{ id: 'g1', name: '办公系统', targetCount: 0 }]}
+        topOptionLabel="未分组"
+        onChange={() => {}}
+      />,
+    );
+    const input = screen.getByRole('combobox', { name: '分组' });
+    expect(input).toHaveAttribute('aria-expanded', 'false');
+    expect(input).not.toHaveAttribute('aria-controls');
+    pointerTap(input);
+    expect(screen.getByRole('combobox', { name: '分组' })).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('combobox', { name: '分组' })).toHaveAttribute('aria-controls');
   });
 
   it('自绘勾选框与 Label 用 id 绑定后，可及名仍然来自 Label 文本', () => {
