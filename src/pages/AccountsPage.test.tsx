@@ -54,7 +54,7 @@ const PAGE_SIZE = 10;
 
 const ISO = '2026-01-01T00:00:00Z';
 
-function target(i: number): TargetRow {
+function target(i: number, over: Partial<TargetRow> = {}): TargetRow {
   return {
     id: `t-${i}`,
     targetType: i === 2 ? 'database' : 'web',
@@ -64,6 +64,7 @@ function target(i: number): TargetRow {
     createdAt: ISO,
     updatedAt: ISO,
     credentialCount: i === 1 ? 12 : 0,
+    ...over,
   };
 }
 
@@ -251,6 +252,53 @@ describe('主从两栏的取数与选中', () => {
     expect(pickerValue('分组筛选')).toBe('未分组');
     const [still] = mocks.listTargetsPaged.mock.calls.slice(-1)[0] as [TargetFilter, number, number];
     expect(still).toEqual({ groupId: null, unassignedOnly: true });
+  });
+
+  it('行副标题把所属分组放在最前，且截断了也能从 title 读全', async () => {
+    mocks.listGroups.mockResolvedValue([{ id: 'g1', name: '办公系统', targetCount: 1, parentId: null }]);
+    mocks.listTargetsPaged.mockResolvedValue({ rows: [target(1, { groupId: 'g1' })], total: 1, page: 1, pageSize: LIST_LIMIT });
+    renderPage();
+
+    const row = await screen.findByRole('button', { name: /系统-1/ });
+    const meta = row.querySelector('.sys-meta');
+    expect(meta?.textContent).toBe('办公系统 · 网页 · 12个账号');
+    // .sys-meta 是 nowrap+ellipsis：240px 列里必然截断，完整串只能靠 title 兜
+    expect(meta?.getAttribute('title')).toBe('办公系统 · 网页 · 12个账号');
+  });
+
+  it('未归组的行不写「未分组」占位，直接以类型开头', async () => {
+    mocks.listGroups.mockResolvedValue([{ id: 'g1', name: '办公系统', targetCount: 1, parentId: null }]);
+    mocks.listTargetsPaged.mockResolvedValue({ rows: [target(2)], total: 1, page: 1, pageSize: LIST_LIMIT });
+    renderPage();
+
+    const row = await screen.findByRole('button', { name: /系统-2/ });
+    const meta = row.querySelector('.sys-meta');
+    expect(meta?.textContent).toBe('数据库 · 0个账号');
+    expect(meta?.textContent, '交付方 2026-12-07 定的口径：没归组就不显示这一段').not.toContain('未分组');
+  });
+
+  it('组表还没查回来时不编组名：那一行退回不显示分组段', async () => {
+    mocks.listGroups.mockResolvedValue([]);
+    mocks.listTargetsPaged.mockResolvedValue({ rows: [target(1, { groupId: 'g-gone' })], total: 1, page: 1, pageSize: LIST_LIMIT });
+    renderPage();
+
+    const row = await screen.findByRole('button', { name: /系统-1/ });
+    // id 认不出名字 ≠ 未归组：宁可少显示一段，也不要凭空念出一个组名
+    expect(row.querySelector('.sys-meta')?.textContent).toBe('网页 · 12个账号');
+  });
+
+  it('右栏副标题带上当前系统的分组，术语免责那句不被挤掉', async () => {
+    mocks.listGroups.mockResolvedValue([{ id: 'g1', name: '办公系统', targetCount: 1, parentId: null }]);
+    mocks.listTargetsPaged.mockResolvedValue({ rows: [target(1, { groupId: 'g1' })], total: 1, page: 1, pageSize: LIST_LIMIT });
+    renderPage();
+    // 先等系统行出来：标题在首帧就是「未选择系统」，findByRole 会立刻命中那个占位而不是等数据
+    await screen.findByRole('button', { name: /系统-1/ });
+
+    const subtitle = screen.getByRole('heading', { level: 2 }).parentElement;
+    expect(subtitle?.textContent).toContain('办公系统 · 当前系统下的所有托管账号');
+    expect(subtitle?.textContent).toContain('不是本软件的登录凭据');
+    // 分组走副标题而不是标题：h2 是标题的可及名，另有按名字查它的用例
+    expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('系统-1');
   });
 
   it('点左栏另一个系统：右栏换 id 取数，页码回到第 1 页', async () => {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import { invalidateTargetLists, queryKeys } from '../lib/queryClient';
@@ -130,6 +130,10 @@ export function AccountsPage() {
     { id: UNASSIGNED, name: '未分组', targetCount: 0, manageable: false },
     ...(groups.data ?? []),
   ];
+  // 行与右栏都要把 groupId 念回组名：查询已经在这发了（上面那条 groups），不再另发一次 IPC
+  const groupNameById = useMemo(() => new Map((groups.data ?? []).map((g) => [g.id, g.name])), [groups.data]);
+  /** 归了组**且组名读得回来**才给这一段；未归组、以及组表还没回来的那一瞬都不显示——绝不编一个名字出来。 */
+  const groupOf = (groupId: string | null): string | null => (groupId ? groupNameById.get(groupId) ?? null : null);
   const targets = useQuery({
     queryKey: queryKeys.targetsPaged(targetFilter, 1, LIST_LIMIT),
     queryFn: () => api.listTargetsPaged(targetFilter, 1, LIST_LIMIT),
@@ -141,6 +145,7 @@ export function AccountsPage() {
   // 未选或选中的目标已被删除时回落到第一条：派生值，不写 effect，也不让右栏对着一个不存在的 id 取数
   const selected = picked && rows.some((r) => r.id === picked) ? picked : (rows[0]?.id ?? null);
   const selectedRow = rows.find((r) => r.id === selected) ?? null;
+  const selectedGroup = groupOf(selectedRow?.groupId ?? null);
 
   const items = useQuery({
     queryKey: selected ? queryKeys.targetItems(selected) : ['targetItems', 'none'],
@@ -298,29 +303,35 @@ export function AccountsPage() {
           {targets.data && rows.length === 0 ? (
             <p className="system-list-empty">还没有接入系统。点上方「+」新建一个目标，再在它下面添加账号。</p>
           ) : null}
-          {rows.map((r) => (
-            <button
-              key={r.id}
-              type="button"
-              className={r.id === selected ? 'system-item active' : 'system-item'}
-              aria-current={r.id === selected ? 'true' : undefined}
-              onClick={() => {
-                setPicked(r.id);
-                setPage(1);
-              }}
-            >
-              <span className="sys-icon" aria-hidden>
-                {r.displayName.slice(0, 1)}
-              </span>
-              <span className="sys-info">
-                <span className="sys-name">{r.displayName}</span>
-                <span className="sys-meta">
-                  {targetTypeLabel(r.targetType)} · {r.credentialCount}个账号
-                  {r.status === 'active' ? '' : ' · 已停用'}
+          {rows.map((r) => {
+            // 组名放最前；未归组不写这一段（交付方 2026-12-07 定的口径，不显示「未分组」占位）
+            const g = groupOf(r.groupId);
+            const meta = `${g ? `${g} · ` : ''}${targetTypeLabel(r.targetType)} · ${r.credentialCount}个账号${r.status === 'active' ? '' : ' · 已停用'}`;
+            return (
+              <button
+                key={r.id}
+                type="button"
+                className={r.id === selected ? 'system-item active' : 'system-item'}
+                aria-current={r.id === selected ? 'true' : undefined}
+                onClick={() => {
+                  setPicked(r.id);
+                  setPage(1);
+                }}
+              >
+                <span className="sys-icon" aria-hidden>
+                  {r.displayName.slice(0, 1)}
                 </span>
-              </span>
-            </button>
-          ))}
+                <span className="sys-info">
+                  <span className="sys-name">{r.displayName}</span>
+                  {/* 这一档是 nowrap + ellipsis（global.css:1105），240px 列里加了组名必然截断，
+                      所以完整串同时挂 title，别留下"看着有、读不全" */}
+                  <span className="sys-meta" title={meta}>
+                    {meta}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         {targets.data && total > rows.length ? (
@@ -334,7 +345,11 @@ export function AccountsPage() {
         <div className="right-header">
           <div className="right-title">
             <h2>{selectedRow?.displayName ?? '未选择系统'}</h2>
-            <p>当前系统下的所有托管账号 · 这里是外部系统账号台账，不是本软件的登录凭据</p>
+            {/* 分组放这一行的开头，不放 <h2>：那是标题的可及名，另有用例按名字查它 */}
+            <p>
+              {selectedGroup ? `${selectedGroup} · ` : ''}当前系统下的所有托管账号 ·
+              这里是外部系统账号台账，不是本软件的登录凭据
+            </p>
           </div>
 
           <div className="right-actions">
