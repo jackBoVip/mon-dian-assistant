@@ -3623,7 +3623,7 @@ dependencies = [
 
 [[package]]
 name = "mon-dian-assistant"
-version = "1.2.8"
+version = "1.2.9"
 dependencies = [
  "aes-gcm",
  "arboard",
