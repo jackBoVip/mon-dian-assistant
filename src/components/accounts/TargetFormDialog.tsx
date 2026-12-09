@@ -12,6 +12,8 @@ import {
 import {
   ADDRESS_FIELD_BY_TYPE,
   CREATABLE_TARGET_TYPES,
+  NO_ADDRESS_TARGET_TYPES,
+  OPTIONAL_ADDRESS_TARGET_TYPES,
   buildTargetInput,
   deriveAddress,
   initialAddress,
@@ -125,6 +127,10 @@ function TargetFields({
   const [originTouched, setOriginTouched] = useState(false);
 
   const addressField = ADDRESS_FIELD_BY_TYPE[targetType] ?? { label: '地址', placeholder: '' };
+  /** 「其他」类只填 名称 + 分组 + 类型：地址栏整块不出现（不是出现再允许留空）。 */
+  const hasAddressField = !NO_ADDRESS_TARGET_TYPES.includes(targetType);
+  /** 「应用」的地址是可选的本机路径；其余显示地址栏的类型仍必填。 */
+  const addressRequired = hasAddressField && !OPTIONAL_ADDRESS_TARGET_TYPES.includes(targetType);
   const trimmedAddress = address.trim();
 
   // 派生结果实时显示：用户填一栏就得看得见后端拿到的是哪几栏，端口写错在这里就能发现
@@ -242,7 +248,8 @@ function TargetFields({
       notify('warning', '请填写系统名称。');
       return;
     }
-    if (!trimmedAddress) {
+    // 「其他」类没有地址栏，「应用」类的路径可不填：只有必填档拦这一条
+    if (addressRequired && !trimmedAddress) {
       notify('warning', `请填写${addressField.label}。没有地址无法打开或填充。`);
       return;
     }
@@ -326,30 +333,37 @@ function TargetFields({
           required
         />
 
-        <TextField
-          label={addressField.label}
-          value={address}
-          onChange={(e) => setAddress(e.target.value)}
-          placeholder={addressField.placeholder}
-        />
+        {hasAddressField ? (
+          <TextField
+            label={addressField.label}
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+            placeholder={addressField.placeholder}
+            hint={addressRequired ? undefined : '可不填；填了才能从账号行「打开应用」启动它'}
+          />
+        ) : null}
 
-        <TextField
-          label="允许填充 Origin"
-          value={effectiveOrigin}
-          onChange={(e) => {
-            setAllowedOrigin(e.target.value);
-            setOriginTouched(true);
-          }}
-          placeholder={derivedOrigin ? '留空则跟随上方地址' : '终端 / 数据库通常留空'}
-          hint="未手动修改时自动跟随上方地址派生；手动填写后以手填值为准。填充按此值逐字比对。"
-        />
-        <p className="text-xs text-ink-muted" aria-live="polite">
-          按地址派生：{derivedOrigin || '（当前类型不派生 Origin）'}
-        </p>
-        {effectiveOrigin.trim() && effectiveOrigin.trim() !== derivedOrigin ? (
-          <p className="text-xs text-warning">
-            当前值与地址派生值不一致，填充将以「{effectiveOrigin.trim()}」逐字比对。
-          </p>
+        {hasAddressField ? (
+          <>
+            <TextField
+              label="允许填充 Origin"
+              value={effectiveOrigin}
+              onChange={(e) => {
+                setAllowedOrigin(e.target.value);
+                setOriginTouched(true);
+              }}
+              placeholder={derivedOrigin ? '留空则跟随上方地址' : '终端 / 数据库通常留空'}
+              hint="未手动修改时自动跟随上方地址派生；手动填写后以手填值为准。填充按此值逐字比对。"
+            />
+            <p className="text-xs text-ink-muted" aria-live="polite">
+              按地址派生：{derivedOrigin || '（当前类型不派生 Origin）'}
+            </p>
+            {effectiveOrigin.trim() && effectiveOrigin.trim() !== derivedOrigin ? (
+              <p className="text-xs text-warning">
+                当前值与地址派生值不一致，填充将以「{effectiveOrigin.trim()}」逐字比对。
+              </p>
+            ) : null}
+          </>
         ) : null}
 
         {trimmedAddress ? (

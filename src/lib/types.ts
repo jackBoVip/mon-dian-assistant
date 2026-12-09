@@ -33,8 +33,11 @@ export const TARGET_TYPE_LABELS: Record<KnownTargetType, string> = {
   network_device: '网络设备',
   cloud_service: '云平台',
   file_transfer: '文件传输',
-  application: '应用账号',
-  generic_secret: '其他秘密',
+  // 这两档从出厂 CHECK 起就在库里（migrations/0001_init.sql:99-101），此前只是没放进新建下拉。
+  // 2026-12-08 交付方点名改叫「应用」「其他」，所以历史上导入过的同类型行也一起改口——
+  // 同一份字典不该在两处有两个名字。
+  application: '应用',
+  generic_secret: '其他',
 }
 
 export function targetTypeLabel(t: string): string {
@@ -49,7 +52,7 @@ export const TYPE_FILTERS: Array<{ key: 'all' | KnownTargetType; label: string }
   { key: 'network_device', label: '网络设备' },
   { key: 'cloud_service', label: '云平台' },
   { key: 'file_transfer', label: '文件传输' },
-  { key: 'application', label: '应用账号' },
+  { key: 'application', label: '应用' },
   { key: 'generic_secret', label: '其他' },
 ]
 

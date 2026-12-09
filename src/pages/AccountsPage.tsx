@@ -40,7 +40,7 @@ const UNASSIGNED = '@unassigned';
  * 那颗跳转按钮的说法，必须等于命令真正做的事（后端按类型分三路，见 commands/launcher.rs::connect_target）：
  * web 开浏览器并等扩展填充；terminal 交终端档；database 交引擎档；其余类型只把非秘密连接信息放进剪贴板。
  */
-function openActionLabel(itemType: string): { aria: string; title: string } {
+function openActionLabel(itemType: string): { aria: string; title: string; disabled?: boolean } {
   switch (itemType) {
     case 'web':
       return { aria: '打开并填充', title: '打开并填充' };
@@ -48,6 +48,13 @@ function openActionLabel(itemType: string): { aria: string; title: string } {
       return { aria: '连接终端', title: '连接终端' };
     case 'database':
       return { aria: '用数据库工具打开', title: '按引擎交给「外部工具」里配的客户端；没配置则交系统默认' };
+    // 「应用」那一栏存的是本机路径，`connect_target` 里已有一条专门的分路（先于 host 空值闸），
+    // 所以这句"直接启动它"兑得出：路径没填时后端报的是「还没填本机路径」那一句中文。
+    case 'application':
+      return { aria: '打开应用', title: '按「应用地址」里填的本机路径直接启动它；没填会提示先补上' };
+    // 交付方点名：「其他」不需要打开。按钮留着但收掉并说明原因，比藏起来更容易被理解。
+    case 'generic_secret':
+      return { aria: '打开', title: '该类型不需要打开：只登记系统名称、分组与类型', disabled: true };
     default:
       return { aria: '复制连接信息', title: '该类型由本机客户端完成：复制不含密码的连接信息' };
   }
@@ -164,6 +171,7 @@ export function AccountsPage() {
   const current = Math.min(page, totalPages);
   const pageRows = filtered.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
   const defaultItem = all.find((it) => it.isDefaultForCurrentUser) ?? null;
+  const defaultOpenAction = defaultItem ? openActionLabel(defaultItem.itemType) : null;
 
   const qc = useQueryClient();
   function refresh() {
@@ -397,11 +405,13 @@ export function AccountsPage() {
               className="filter-btn"
               aria-label="打开默认账号"
               title={
-                defaultItem
-                  ? `${openActionLabel(defaultItem.itemType).aria}默认账号：${defaultItem.accountAlias}`
-                  : '该系统还没有默认账号，先在账号行上点「设为默认」'
+                !defaultItem
+                  ? '该系统还没有默认账号，先在账号行上点「设为默认」'
+                  : defaultOpenAction?.disabled
+                    ? '该类型的账号不需要打开'
+                    : `${defaultOpenAction?.aria}默认账号：${defaultItem.accountAlias}`
               }
-              disabled={!defaultItem || !selected}
+              disabled={!defaultItem || !selected || defaultOpenAction?.disabled === true}
               onClick={() => {
                 if (defaultItem) openOne(defaultItem);
               }}
@@ -660,6 +670,7 @@ function CredentialRow({
   onDelete: () => void;
 }) {
   const disabled = item.status !== 'active';
+  const action = openActionLabel(item.itemType);
   return (
     <div className="table-row" role="row">
       <div className="table-cell title" role="cell">
@@ -687,9 +698,9 @@ function CredentialRow({
           <button
             type="button"
             className="action-icon-btn"
-            aria-label={`${openActionLabel(item.itemType).aria} ${item.accountAlias}`}
-            title={disabled ? '账号已停用，先启用后再打开' : openActionLabel(item.itemType).title}
-            disabled={disabled}
+            aria-label={`${action.aria} ${item.accountAlias}`}
+            title={disabled ? '账号已停用，先启用后再打开' : action.title}
+            disabled={disabled || action.disabled === true}
             onClick={onOpen}
           >
             <Icon name="externalLink" size={16} />

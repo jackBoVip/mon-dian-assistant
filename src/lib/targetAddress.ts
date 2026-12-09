@@ -85,6 +85,11 @@ export function deriveAddress(targetType: string, raw: string): DerivedAddress {
   if (targetType === 'web') return fromWeb(addr)
   if (targetType === 'database') return fromJdbc(addr)
   if (targetType === 'terminal') return fromAuthority(addr, 'ssh')
+  // 「应用」那一栏存的是**本机应用路径**（/Applications/Foo.app、C:\…\app.exe），不是网络地址：
+  // 只原样存进 url，绝不派生 host/port/protocol/allowedOrigin。落进下面的 fromAuthority 会把
+  // 整条路径当成主机名，后端 `connect_target` 就会拿着 "user@/Applications/Foo.app" 去复制，
+  // 「打开应用」也永远填不出可用值。origin 恒空——本机路径不是网页 origin，填充链本就该拒它。
+  if (targetType === 'application') return { ...EMPTY, url: addr }
   return fromAuthority(addr, '')
 }
 
@@ -129,7 +134,25 @@ export const ADDRESS_FIELD_BY_TYPE: Record<string, { label: string; placeholder:
   web: { label: '登录地址 (URL)', placeholder: 'https://oa.example.cn' },
   terminal: { label: '连接地址 (IP:Port)', placeholder: '例如: 192.168.1.100:22' },
   database: { label: '连接字符串', placeholder: 'jdbc:mysql://127.0.0.1:3306/db' },
+  // 交付方 2026-12-08 新增：这一栏存本机路径，示例两种系统各给一个，别让人填成网址
+  application: { label: '应用地址', placeholder: '例如 /Applications/DBeaver.app 或 C:\\Program Files\\...\\app.exe' },
 }
 
-/** 新增系统只给这三类（交付方 2026-10-18 指定）；其余五类仍可导入与展示，见 lib/types.ts KNOWN_TARGET_TYPES。 */
-export const CREATABLE_TARGET_TYPES = ['web', 'terminal', 'database'] as const
+/**
+ * 完全不显示地址栏的类型：只填 名称 + 分组 + 类型 即可。
+ *
+ * 刻意做成显式名单，而不是"ADDRESS_FIELD_BY_TYPE 里没条目就隐藏"——那张表缺条目时
+ * 弹窗会回退成通用的「地址」栏，那是为了服务导入来的 cloud_service / network_device 等
+ * 旧类型行（它们的地址仍然要能看能改）。
+ */
+export const NO_ADDRESS_TARGET_TYPES: readonly string[] = ['generic_secret']
+
+/** 显示地址栏、但允许留空的类型（交付方点名「应用地址」可以不填）。其余照旧必填。 */
+export const OPTIONAL_ADDRESS_TARGET_TYPES: readonly string[] = ['application']
+
+/**
+ * 新增系统给这五档（数组顺序即下拉顺序）。前三档是交付方 2026-10-18 指定的；
+ * 「应用」「其他」是 2026-12-08 加回来的——两档从出厂 CHECK 起就在库里
+ * （migrations/0001_init.sql:99-101），只是没进新建下拉，其余类型仍可导入与展示。
+ */
+export const CREATABLE_TARGET_TYPES = ['web', 'terminal', 'database', 'application', 'generic_secret'] as const

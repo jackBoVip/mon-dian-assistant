@@ -63,6 +63,10 @@ pub enum AppError {
     ExternalToolRejected(String),
     #[error("目标与凭据不属于同一记录")]
     TargetCredentialMismatch,
+    /// 「应用」类台账没填本机路径就要启动它。单独一枚码：这不是"参数写错了"也不是"系统启动失败"，
+    /// 界面要能说清是"还没填"，而不是笼统报「参数不合法」。
+    #[error("这个应用还没填本机路径，请在「编辑系统」的「应用地址」里补上")]
+    AppPathMissing,
     #[error("该凭据已停用，不能作为默认账号")]
     CredentialDisabled,
     #[error("未找到有效的默认账号，请先选择账号")]
@@ -225,6 +229,7 @@ impl AppError {
             AppError::MenuProtected(_) => "MENU_PROTECTED",
             AppError::ExternalToolRejected(_) => "EXTERNAL_TOOL_REJECTED",
             AppError::TargetCredentialMismatch => "TARGET_CREDENTIAL_MISMATCH",
+            AppError::AppPathMissing => "APP_PATH_MISSING",
             AppError::CredentialDisabled => "CREDENTIAL_DISABLED",
             AppError::NoDefaultCredential => "NO_DEFAULT_CREDENTIAL",
             AppError::TicketInvalid => "TICKET_INVALID",

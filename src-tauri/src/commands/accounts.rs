@@ -305,12 +305,26 @@ pub fn find_similar_targets(address: String) -> Result<Vec<repo::TargetRow>> {  
     core.vault.with_vk(|vk| repo::find_similar_targets(&core.db, vk, &address))
 }
 
+/// 「应用」那一栏存的是**本机应用路径**（不是 URL）：手录入时要求它现在就存在，打错路径当场知道，
+/// 而不是等点「打开应用」才发现。校验直接复用 `external_tools::clean_app_path`——绝对路径、
+/// 存在性、控制字符、长度四条连同四条中文报错都是现成的，这里不另写一份。
+///
+/// 空串放过（交付方点名"可以不填"）。导入侧刻意不套这一条：换机或目标程序卸载后路径必然失效，
+/// 硬校验会把整行挡在门外，那种老化交给启动时的中文错误兜住。
+fn check_app_path(target_type: &str, url: &str) -> Result<()> {
+    if target_type == "application" {
+        crate::external_tools::clean_app_path(url)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn create_target(input: CreateTargetInput) -> Result<repo::TargetRow> {
     let core = crate::state::core();
     let user = core.check_session()?;
     rbac::require(&core.db, &user, perm::ACC_CREATE)?;
     let nt = input.into_new();
+    check_app_path(&nt.target_type, &nt.meta.url)?;
     if nt.target_type == "terminal" || nt.target_type == "file_transfer" {
         let allow_weak = settings::get_bool(&core.db, "allow_insecure_protocols", false);
         if repo::is_insecure_protocol(&nt.target_type, &nt.meta.protocol) && !allow_weak {
@@ -329,6 +343,7 @@ pub fn update_target(target_id: String, input: CreateTargetInput) -> Result<repo
     let user = core.check_session()?;
     rbac::require(&core.db, &user, perm::ACC_UPDATE)?;
     let nt = input.into_new();
+    check_app_path(&nt.target_type, &nt.meta.url)?;
     if repo::is_insecure_protocol(&nt.target_type, &nt.meta.protocol) && !settings::get_bool(&core.db, "allow_insecure_protocols", false) {
         return Err(AppError::InsecureProtocolDisabled);
     }
@@ -606,7 +621,7 @@ pub(crate) fn doc_of(core: &AppCore, item_id: &str) -> Option<SearchDoc> {
 
 #[cfg(test)]
 mod tests {
-    use super::{insecure_flag, page_in_range, should_clear_clipboard, target_query, TargetFilter};
+    use super::{check_app_path, insecure_flag, page_in_range, should_clear_clipboard, target_query, TargetFilter};
     use crate::db::repo;
 
     /// 验收 9.1：清理只在本应用写入的值仍在剪贴板时尝试；用户后来复制的内容不得被覆盖。
@@ -715,5 +730,20 @@ mod tests {
         assert!(!page_in_range(-1, 20));
         assert!(!page_in_range(1, 0), "一页 0 条没有意义");
         assert!(!page_in_range(1, 201), "页大小上限 200：否则分页只是摆设");
+    }
+
+    /// 「应用」那一栏存的是本机路径：手录入必须当场判存在，空串放过（交付方点名可不填），
+    /// 其余类型一律不管——把这条规则写错最典型的后果是"网页档也被路径校验拦住"。
+    #[test]
+    fn app_path_rule_only_applies_to_the_application_type() {
+        assert!(check_app_path("application", "").is_ok(), "应用地址可不填");
+        assert!(check_app_path("application", "   ").is_ok(), "纯空白等同没填");
+        assert!(check_app_path("application", "/").is_ok(), "存在且绝对 → 放过");
+        assert!(check_app_path("application", "/definitely/not/here.app").is_err(), "本机没有这个程序要当场拒");
+        assert!(check_app_path("application", "relative/Foo.app").is_err(), "相对路径不是本机应用路径");
+
+        for t in ["web", "terminal", "database", "generic_secret"] {
+            assert!(check_app_path(t, "whatever").is_ok(), "{t} 档不该被路径规则管到");
+        }
     }
 }

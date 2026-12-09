@@ -318,7 +318,15 @@ pub fn open_target(target_id: String) -> Result<ActionReply> {
     let (url, target_type, protocol) = core.vault.with_vk(|vk| {
         let m = repo::target_meta(vk, &core.db, &target_id)?;
         let t = repo::get_target_row(&core.db, &target_id)?;
-        let url = if m.url.is_empty() { format!("{}://{}", m.protocol, m.host) } else { m.url.clone() };
+        // 只有 protocol/host 里真有一个值时才拼回去。两者都空却仍然拼，会得到一个非空的 "://"，
+        // 下面那句 `url.is_empty()` 就白判了——「应用」类恰恰是空 host、空 protocol，最容易撞这一条。
+        let url = if !m.url.is_empty() {
+            m.url.clone()
+        } else if m.protocol.is_empty() && m.host.is_empty() {
+            String::new()
+        } else {
+            format!("{}://{}", m.protocol, m.host)
+        };
         Ok::<_, AppError>((url, t.target_type, m.protocol))
     })?;
     if url.is_empty() {
@@ -331,6 +339,11 @@ pub fn open_target(target_id: String) -> Result<ActionReply> {
     // 但也不该被一律判无效输入——按引擎交给配置好的数据库客户端，没配置才交系统默认。
     if target_type == "database" {
         return open_database_target(&core, &user, &target_id, &url, &protocol, "accounts.open_target", "target");
+    }
+    // 「应用」存的是本机路径，没有 https|ssh 这类 scheme，必须赶在下面的 scheme 白名单之前分流出去
+    // （处理方式与上面 database 那条支路同源，否则会一律被判「参数不合法」）
+    if target_type == "application" {
+        return launch_app_path(&core, &user, &target_id, &url, "accounts.open_target", "target");
     }
     let scheme = url.split(':').next().unwrap_or("").to_lowercase();
     if !matches!(scheme.as_str(), "https" | "http" | "ssh" | "sftp" | "rdp" | "vnc") {
@@ -377,6 +390,38 @@ fn open_database_target(
     Ok(ActionReply {
         opened: Some(quick_launcher::query::address_summary(&addr)),
         ..ActionReply::ok(action, &format!("{note}；非秘密连接信息（不含密码）已复制到剪贴板"))
+    })
+}
+
+/// 「应用」类台账的启动：那一栏存的是**本机应用路径**，直接交给系统启动它。
+///
+/// 三条边界：
+/// ① 路径只作为参数交给系统启动器，凭据一个字都不参与（沿用终端那条"密码不写入命令行"的口径）；
+/// ② 回显与审计只给**文件名**，不给整条本机路径——同 `AppError::ExternalToolRejected`
+///    那句「正文不含路径本身」，审计与界面都不该抄一整条本机路径；
+/// ③ 拉起只在 Rust 侧发生：`capabilities/default.json` 不含 shell/fs/http，JS 拿不到这个能力。
+fn launch_app_path(
+    core: &AppCore,
+    user: &str,
+    ref_id: &str,
+    path: &str,
+    action: &str,
+    ref_kind: &str,
+) -> Result<ActionReply> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(AppError::AppPathMissing);
+    }
+    ::open::that(path).map_err(|e| AppError::internal("启动应用", &e))?;
+    audit(&core, Some(user), action, Some(ref_kind), Some(ref_id), true, None, "launcher");
+    // 只报文件名：整条路径进审计与界面都没有可读价值，反而把本机结构抄进了日志
+    let shown = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "已登记的应用".to_string());
+    Ok(ActionReply {
+        opened: Some(shown),
+        ..ActionReply::ok(action, "已按台账里的本机路径启动这个应用")
     })
 }
 
@@ -469,6 +514,12 @@ pub fn connect_target(item_id: String) -> Result<ActionReply> {
         let p = repo::item_payload(vk, &core.db, &item_id)?;
         Ok::<_, AppError>((m.host, m.port, m.protocol, p.username, m.url, m.database_name))
     })?;
+    // 「应用」那一栏填的是本机路径，不是主机名——地址派生刻意不给它 host/protocol
+    // （见 lib/targetAddress.ts 的 application 分支），所以必填字段是 url。
+    // 这条分流必须排在下面的 host 空值闸**之前**，否则应用档一点「打开应用」就报「参数不合法」。
+    if row.item_type == "application" {
+        return launch_app_path(&core, &user, &item_id, &url, "accounts.connect", "item");
+    }
     if host.is_empty() {
         return Err(AppError::InvalidInput);
     }

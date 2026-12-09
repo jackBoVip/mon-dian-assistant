@@ -112,16 +112,87 @@ describe('TargetFormDialog 版式（原型 948-1004）', () => {
     expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument();
   });
 
-  it('系统类型只有网页·终端·数据库三档，被撤掉的五档不出现在新建下拉里', async () => {
+  it('系统类型五档按 CREATABLE 顺序排，仍未提供的那三类不出现在新建下拉里', async () => {
     renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
     /* 展开一次读全表再逐项比对，而不是 queryByRole('option') 查不到就算过：
      * Radix 的选项在收起时根本不在 DOM 里，那种写法会变成永远为真的空转。
      * 也只展开一次——每枚档位各开合一轮会把挂载/卸载叠起来拖慢 teardown。 */
     const types = await options('系统类型');
-    expect(types).toEqual(['网页', '终端', '数据库']);
-    for (const gone of ['网络设备', '云平台', '文件传输', '应用账号', '其他秘密']) {
-      expect(types, `${gone} 不该回到新建下拉里`).not.toContain(gone);
+    // 应用 / 其他 是 2026-12-08 加回来的两档（库里这两值从出厂 CHECK 起就在）
+    expect(types).toEqual(['网页', '终端', '数据库', '应用', '其他']);
+    for (const gone of ['网络设备', '云平台', '文件传输']) {
+      expect(types, `${gone} 仍未放进新建下拉`).not.toContain(gone);
     }
+  });
+
+  it('选「应用」→ 那一栏叫「应用地址」，且路径不派生成主机', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await chooseOption('系统类型', '应用');
+
+    const field = screen.getByLabelText('应用地址');
+    expect(field).toBeInTheDocument();
+    expect(field.getAttribute('placeholder')).toContain('/Applications/');
+    // 旧的登录地址那一栏不该同时出现（文案是逐档联动的，不是全局改名）
+    expect(screen.queryByLabelText('登录地址 (URL)')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('系统名称'), { target: { value: 'DBeaver' } });
+    fireEvent.change(field, { target: { value: '/Applications/DBeaver.app' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存系统' }));
+
+    await waitFor(() => expect(mocks.createTarget).toHaveBeenCalledTimes(1));
+    const input = mocks.createTarget.mock.calls[0][0] as Record<string, unknown>;
+    expect(input.targetType).toBe('application');
+    expect(input.url).toBe('/Applications/DBeaver.app');
+    // 落进 fromAuthority 的话这里会变成 host='/Applications/DBeaver.app'，后端会把路径当主机复制
+    expect(input.host).toBe('');
+    expect(input.allowedOrigin).toBe('');
+  });
+
+  it('「应用」留空也能保存（交付方点名可不填）', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await chooseOption('系统类型', '应用');
+    fireEvent.change(screen.getByLabelText('系统名称'), { target: { value: '某个应用' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存系统' }));
+
+    await waitFor(() => expect(mocks.createTarget).toHaveBeenCalledTimes(1));
+    expect(mocks.createTarget.mock.calls[0][0].url).toBe('');
+    expect(lastNotify()?.text ?? '').not.toContain('请填写应用地址');
+  });
+
+  it('选「其他」→ 地址栏与 Origin 栏整块不出现，只填名称就能建', async () => {
+    renderWithClient(<TargetFormDialog open onClose={vi.fn()} onSaved={vi.fn()} />);
+    await chooseOption('系统类型', '其他');
+
+    for (const gone of ['应用地址', '登录地址 (URL)', '连接地址 (IP:Port)', '连接字符串', '允许填充 Origin']) {
+      expect(screen.queryByLabelText(gone), `「其他」档不该出现${gone}`).toBeNull();
+    }
+    // 分组栏还在：交付方要的是 名称 + 分组 + 类型 三项
+    expect(screen.getByRole('combobox', { name: '分组' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('系统名称'), { target: { value: '一台共享打印机' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存系统' }));
+
+    await waitFor(() => expect(mocks.createTarget).toHaveBeenCalledTimes(1));
+    const input = mocks.createTarget.mock.calls[0][0] as Record<string, unknown>;
+    expect(input.targetType).toBe('generic_secret');
+    // 提交体仍是完整的 11 个键（Rust CreateTargetInput 是 deny_unknown_fields，少一键就是运行时错误）
+    expect(Object.keys(input)).toHaveLength(11);
+    expect(input.url).toBe('');
+  });
+
+  it('编辑一条应用记录时，本机路径回显在「应用地址」里', async () => {
+    mocks.targetDetail.mockResolvedValue(
+      detail({
+        target: { ...detail().target, targetType: 'application', displayName: 'DBeaver' },
+        meta: { ...detail().meta, url: '/Applications/DBeaver.app', host: '', port: '', protocol: '', allowedOrigin: '' },
+      }),
+    );
+    renderWithClient(<TargetFormDialog open targetId="t-9" onClose={vi.fn()} onSaved={vi.fn()} />);
+    await screen.findByLabelText('系统名称');
+
+    expect(screen.getByLabelText('应用地址')).toHaveValue('/Applications/DBeaver.app');
+    // 类型初值落不进下拉的话，一保存就把应用改成了网页
+    expect(selectValue('系统类型')).toBe('应用');
   });
 
   it('分组候选来自后端真实分组、第一项是未分组，且这一栏能打字筛选（原型那三项是写死的示例）', async () => {
@@ -404,7 +475,8 @@ describe('TargetFormDialog 编辑形态（交付方 2026-10-19：系统要能改
     renderWithClient(<TargetFormDialog open targetId="t-9" onClose={vi.fn()} onSaved={vi.fn()} />);
     await screen.findByLabelText('系统名称');
 
-    expect(await options('系统类型')).toEqual(['网络设备', '网页', '终端', '数据库']);
+    // 基数是新建那五档，编辑这条的原值（网络设备）排在最前
+    expect(await options('系统类型')).toEqual(['网络设备', '网页', '终端', '数据库', '应用', '其他']);
     expect(selectValue('系统类型')).toBe('网络设备');
   });
 

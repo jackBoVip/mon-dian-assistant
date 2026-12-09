@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ADDRESS_FIELD_BY_TYPE, buildTargetInput, deriveAddress } from './targetAddress'
+import { ADDRESS_FIELD_BY_TYPE, buildTargetInput, CREATABLE_TARGET_TYPES, deriveAddress, NO_ADDRESS_TARGET_TYPES, OPTIONAL_ADDRESS_TARGET_TYPES } from './targetAddress'
 
 /**
  * 一栏地址 → 后端分列字段的派生表。
@@ -142,5 +142,44 @@ describe('ADDRESS_FIELD_BY_TYPE', () => {
     expect(ADDRESS_FIELD_BY_TYPE.web).toEqual({ label: '登录地址 (URL)', placeholder: 'https://oa.example.cn' })
     expect(ADDRESS_FIELD_BY_TYPE.terminal).toEqual({ label: '连接地址 (IP:Port)', placeholder: '例如: 192.168.1.100:22' })
     expect(ADDRESS_FIELD_BY_TYPE.database).toEqual({ label: '连接字符串', placeholder: 'jdbc:mysql://127.0.0.1:3306/db' })
+  })
+})
+
+describe('「应用」与「其他」两档（2026-12-08 加回新建下拉）', () => {
+  it('应用地址是**本机路径**：只原样存进 url，绝不派生成主机', () => {
+    // 落进 fromAuthority 的话，/Applications/Foo.app 会被当成 host，
+    // 后端 connect_target 就拿着 "user@/Applications/Foo.app" 去复制，「打开应用」永远填不出可用值
+    expect(deriveAddress('application', '/Applications/DBeaver.app')).toEqual({
+      url: '/Applications/DBeaver.app',
+      host: '',
+      port: '',
+      protocol: '',
+      databaseName: '',
+      allowedOrigin: '',
+    })
+    expect(deriveAddress('application', '  C:\\Program Files\\Foo\\foo.exe  ').url).toBe('C:\\Program Files\\Foo\\foo.exe')
+  })
+
+  it('「其他」没有地址栏：留空派生全空，提交体仍是完整的 11 个键', () => {
+    expect(NO_ADDRESS_TARGET_TYPES).toContain('generic_secret')
+    expect(OPTIONAL_ADDRESS_TARGET_TYPES).toContain('application')
+    const input = buildTargetInput('某台打印机', 'generic_secret', '', 'g1')
+    expect(Object.keys(input).sort()).toEqual(
+      ['allowedOrigin', 'databaseName', 'displayName', 'groupId', 'host', 'port', 'protocol', 'tenant', 'targetType', 'url', 'vendor'].sort(),
+    )
+    expect(input.url).toBe('')
+    expect(input.groupId).toBe('g1')
+  })
+
+  it('新建下拉五档、顺序即展示顺序', () => {
+    expect([...CREATABLE_TARGET_TYPES]).toEqual(['web', 'terminal', 'database', 'application', 'generic_secret'])
+  })
+
+  it('应用档的 label 与占位说的是本机路径，不是网址', () => {
+    expect(ADDRESS_FIELD_BY_TYPE.application.label).toBe('应用地址')
+    expect(ADDRESS_FIELD_BY_TYPE.application.placeholder).toContain('/Applications/')
+    expect(ADDRESS_FIELD_BY_TYPE.application.placeholder).toContain('app.exe')
+    // 其他档刻意不在表里：它靠 NO_ADDRESS_TARGET_TYPES 整块隐藏，而不是显示一个通用「地址」栏
+    expect(ADDRESS_FIELD_BY_TYPE.generic_secret).toBeUndefined()
   })
 })

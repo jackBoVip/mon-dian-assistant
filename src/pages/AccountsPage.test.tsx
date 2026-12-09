@@ -531,6 +531,27 @@ describe('行内四颗动作钮只说后端做得到的事', () => {
     expect(mocks.openAndFill).not.toHaveBeenCalled();
   });
 
+  /** 2026-12-08 新加的两档：应用要真的给出「打开应用」这条可点的路，其他类则明确不需要打开。 */
+  it('「应用」那颗钮叫「打开应用」且可点；「其他」那颗收掉并说明不需要打开', async () => {
+    mocks.targetItems.mockResolvedValue([
+      item(90, { id: 'i-app', accountAlias: '本机应用', itemType: 'application' }),
+      item(91, { id: 'i-other', accountAlias: '别的登记', itemType: 'generic_secret' }),
+    ]);
+    renderPage();
+
+    const app = await screen.findByRole('button', { name: '打开应用 本机应用' });
+    expect(app.getAttribute('title')).toContain('应用地址');
+    expect(app).toBeEnabled();
+    // 应用走的是既有的跳转钮那条路（connect_target），不是填充票——路径不是网页 origin
+    fireEvent.click(app);
+    await waitFor(() => expect(mocks.connectTarget).toHaveBeenCalledWith('i-app'));
+    expect(mocks.openAndFill).not.toHaveBeenCalled();
+
+    const other = screen.getByRole('button', { name: '打开 别的登记' });
+    expect(other).toBeDisabled();
+    expect(other.getAttribute('title')).toContain('该类型不需要打开');
+  });
+
   it('停用账号：徽标写停用，打开钮禁用并说明要先启用', async () => {
     renderPage();
     await screen.findByText('账号-7');
